@@ -126,7 +126,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.67\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.68\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -650,6 +650,7 @@ class SmbNasActivity : Activity() {
         }
     }
     private fun compactBackup(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,name:String,plan:PrefixPlan,identity:ArcIdentity) {
+        val jobStarted=android.os.SystemClock.elapsedRealtime()
         val current=prefixPlan(d)
         require(readIdentity(d).config==identity.config) { "Config changed" }
         require(current.capacity==plan.capacity && current.bytes==plan.bytes && current.mbr.contentEquals(plan.mbr)) { "USB layout changed" }
@@ -664,22 +665,25 @@ class SmbNasActivity : Activity() {
                 try {
                     val md=MessageDigest.getInstance("SHA-256")
                     val started=android.os.SystemClock.elapsedRealtime()
+                    var usbNs=0L; var shaNs=0L; var writeNs=0L
                     UsbRawDevice.open(usb,d).use { raw ->
                         raw.init()
                         require(raw.blockSize==512 && raw.capacityBytes==plan.capacity) { "USB geometry changed" }
                         val m=ByteArray(512)
                         raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
                         require(m.contentEquals(plan.mbr)) { "USB MBR changed" }
-                        temp.outputStream.use { out ->
-                            val buffer=ByteArray(65536)
+                        java.io.BufferedOutputStream(temp.outputStream,1024*1024).use { out ->
+                            val buffer=ByteArray(262144)
                             var pos=0L; var last=0L
                             while(pos<plan.bytes) {
                                 check()
                                 val n=minOf(buffer.size.toLong(),plan.bytes-pos).toInt()
-                                val b=if(n==buffer.size) buffer else ByteArray(n)
-                                raw.blockDevice.read(pos/512,java.nio.ByteBuffer.wrap(b))
-                                if(pos==0L) require(b.copyOfRange(0,512).contentEquals(plan.mbr)) { "USB MBR changed" }
-                                md.update(b); out.write(b); pos+=n
+                                var t=System.nanoTime()
+                                raw.blockDevice.read(pos/512,java.nio.ByteBuffer.wrap(buffer,0,n))
+                                usbNs+=System.nanoTime()-t
+                                if(pos==0L) require(buffer.copyOfRange(0,512).contentEquals(plan.mbr)) { "USB MBR changed" }
+                                t=System.nanoTime(); md.update(buffer,0,n); shaNs+=System.nanoTime()-t
+                                t=System.nanoTime(); out.write(buffer,0,n); writeNs+=System.nanoTime()-t; pos+=n
                                 if(pos-last>=8388608 || pos==plan.bytes) {
                                     val sec=(android.os.SystemClock.elapsedRealtime()-started).coerceAtLeast(1)/1000.0
                                     val rate=pos/sec
@@ -688,16 +692,43 @@ class SmbNasActivity : Activity() {
                                     last=pos
                                 }
                             }
-                            out.flush()
+                            val t=System.nanoTime(); out.flush(); writeNs+=System.nanoTime()-t
                         }
                     }
                     val sourceHash=hex(md)
-                    val verified=temp.inputStream.use { hashStream(it,plan.bytes,"Verify NAS") }
+                    val copyMs=android.os.SystemClock.elapsedRealtime()-started
+                    val verifyStarted=android.os.SystemClock.elapsedRealtime()
+                    val verifyMd=MessageDigest.getInstance("SHA-256")
+                    var verifyReadNs=0L; var verifyShaNs=0L; var verifiedBytes=0L; var lastUi=0L
+                    temp.inputStream.use { input ->
+                        val buffer=ByteArray(1024*1024)
+                        while(true) {
+                            check()
+                            var t=System.nanoTime()
+                            val n=input.read(buffer)
+                            verifyReadNs+=System.nanoTime()-t
+                            if(n<0) break
+                            require(n>0) { "SMB read made no progress" }
+                            t=System.nanoTime(); verifyMd.update(buffer,0,n); verifyShaNs+=System.nanoTime()-t
+                            verifiedBytes+=n
+                            require(verifiedBytes<=plan.bytes) { "NAS size exceeds expected" }
+                            val now=android.os.SystemClock.elapsedRealtime()
+                            if(now-lastUi>=500 || verifiedBytes==plan.bytes) {
+                                val rate=verifiedBytes/((now-verifyStarted).coerceAtLeast(1)/1000.0)
+                                val msg="Verify NAS: "+verifiedBytes+" / "+plan.bytes+" ("+(verifiedBytes*100/plan.bytes)+"%) • "+"%.1f".format(rate/1048576)+" MiB/s • ETA "+((plan.bytes-verifiedBytes)/rate).toLong()+"s"
+                                runOnUiThread { if(!isDestroyed) progress.text=msg }
+                                lastUi=now
+                            }
+                        }
+                    }
+                    val verified=verifiedBytes to hex(verifyMd)
+                    val verifyMs=android.os.SystemClock.elapsedRealtime()-verifyStarted
+                    val timings="Performance (ms): USB read="+usbNs/1000000+"; source SHA="+shaNs/1000000+"; SMB buffered write/flush="+writeNs/1000000+"; copy wall="+copyMs+"; NAS read="+verifyReadNs/1000000+"; verify SHA="+verifyShaNs/1000000+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted)+"\nBuffers: USB 256 KiB / SMB write 1 MiB / verify 1 MiB"
                     check()
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.67\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.68\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
@@ -710,7 +741,7 @@ class SmbNasActivity : Activity() {
                         reportTemp.renameTo(sidecar,false)
                         require(sidecar.exists() && sidecar.length()==bytes.size.toLong()) { "TXT publish not confirmed" }
                     }
-                    saveReport("PASS DIRECT COMPACT PREFIX BACKUP + TXT\nTXT: "+sidecar.path+"\n"+identity.summary+"\n\nUSB READ ONLY\nNAS: "+final.path+"\nUSB capacity: "+plan.capacity+"\nIMG bytes: "+plan.bytes+"\nSource SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nNo partition resize. Not a boot test.")
+                    saveReport("PASS DIRECT COMPACT PREFIX BACKUP + TXT\nTXT: "+sidecar.path+"\n"+identity.summary+"\n\nUSB READ ONLY\nNAS: "+final.path+"\nUSB capacity: "+plan.capacity+"\nIMG bytes: "+plan.bytes+"\nSource SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nTotal job ms: "+(android.os.SystemClock.elapsedRealtime()-jobStarted)+"\nNo partition resize. Not a boot test.")
                 } catch(e:Exception) {
                     throw java.io.IOException("Backup incomplete; check partial or final path before retry: "+temp.path+" / "+final.path,e)
                 }
