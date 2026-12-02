@@ -32,6 +32,10 @@ class NetworkVerifyActivity : Activity() {
     private var running = false
     private lateinit var rawName: EditText
     private var rawMode = 0
+    private lateinit var destinationLabel: TextView
+    private lateinit var connectionLabel: TextView
+    private var chosenFile: String? = null
+    private val prefs by lazy { getSharedPreferences("nas_explorer", MODE_PRIVATE) }
     private val usbManager by lazy { getSystemService(USB_SERVICE) as android.hardware.usb.UsbManager }
 
     override fun onCreate(state: Bundle?) {
@@ -48,12 +52,22 @@ class NetworkVerifyActivity : Activity() {
             setSingleLine(true)
             root.addView(this)
         }
-        host = field("NAS IP / hostname")
-        port = field("SSH port", "22").apply { inputType = InputType.TYPE_CLASS_NUMBER }
-        user = field("SSH username")
+        host = field("NAS IP / hostname", prefs.getString("host", "") ?: "")
+        port = field("SSH port", prefs.getString("port", "22") ?: "22").apply { inputType = InputType.TYPE_CLASS_NUMBER }
+        user = field("SSH username", prefs.getString("user", "") ?: "")
         password = field("SSH password").apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
-        key = field("Trusted SSH host key (known_hosts line)")
-        directory = field("NAS folder", "/volumeUSB3/usbshare")
+        key = field("Trusted SSH host key (known_hosts line)", prefs.getString("key", "") ?: "")
+        connectionLabel = TextView(this).apply { text = "1. เชื่อมต่อ NAS" }
+        root.addView(connectionLabel)
+        root.addView(Button(this).apply {
+            text = "เชื่อมต่อ NAS / เปิดโฟลเดอร์"
+            setOnClickListener { browse(directory.text.toString()) }
+        })
+        root.addView(ToolkitUi.text(this, "2. เลือกปลายทางบน NAS", 18f, ToolkitUi.INK, true))
+        directory = field("NAS folder", prefs.getString("directory", "/") ?: "/").apply { isFocusable = false }
+        destinationLabel = TextView(this).apply { text = "ยังไม่ได้เลือกไฟล์ปลายทาง" }
+        root.addView(destinationLabel)
+        root.addView(ToolkitUi.text(this, "3. เลือกต้นทาง", 18f, ToolkitUi.INK, true))
         pick = Button(this).apply {
             text = "เลือกไฟล์ IMG หลายไฟล์"
             setOnClickListener {
@@ -101,7 +115,88 @@ class NetworkVerifyActivity : Activity() {
         sources = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri }
                   else listOfNotNull(data.data)
         sources = sources.distinct()
-        selected.text = "เลือก " + sources.size + " ไฟล์"
+        selected.text = sources.joinToString("\n") { uri -> runCatching { name(uri) }.getOrDefault(uri.toString()) }
+    }
+
+    private fun browse(requested: String) {
+        if (running) return
+        val h = host.text.toString().trim()
+        val p = port.text.toString().toIntOrNull()
+        val u = user.text.toString().trim()
+        val pw = password.text.toString()
+        val trusted = key.text.toString().trim()
+        val path = requested.ifBlank { "/" }
+        if (h.isEmpty() || p == null || p !in 1..65535 || u.isEmpty() || trusted.isEmpty()) {
+            connectionLabel.text = "กรอกข้อมูล NAS และ Host Key ที่เชื่อถือได้ก่อน"
+            return
+        }
+        if (!path.startsWith("/") || path.any { it.code < 32 || it in "*?[]\\" }) {
+            connectionLabel.text = "Invalid folder"
+            return
+        }
+        running = true
+        cancelled.set(false)
+        connectionLabel.text = "กำลังเชื่อมต่อ..."
+        Thread {
+            try {
+                val jsch = JSch()
+                jsch.setKnownHosts(ByteArrayInputStream((trusted + "\n").toByteArray(Charsets.UTF_8)))
+                val ssh = jsch.getSession(u, h, p)
+                session = ssh
+                ssh.setConfig("StrictHostKeyChecking", "yes")
+                ssh.setPassword(pw)
+                ssh.connect(15000)
+                val sftp = ssh.openChannel("sftp") as ChannelSftp
+                sftp.connect(15000)
+                val entries = sftp.ls(path).filter {
+                    it.filename != "." && it.filename != ".." && !it.attrs.isLink &&
+                    it.filename.none { c -> c.code < 32 || c in "*?[]\\" } &&
+                    (it.attrs.isDir || it.filename.endsWith(".img", true))
+                }.sortedWith(compareBy({ !it.attrs.isDir }, { it.filename.lowercase() }))
+                sftp.disconnect()
+                checkCancel()
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    connectionLabel.text = "เชื่อมต่อสำเร็จ: $h"
+                    prefs.edit().putString("host", h).putString("port", p.toString())
+                        .putString("user", u).putString("key", trusted).apply()
+                    val labels = listOf("↰ โฟลเดอร์ก่อนหน้า", "✓ เลือกโฟลเดอร์นี้") + entries.map {
+                        if (it.attrs.isDir) "📁 " + it.filename else "📄 " + it.filename + " (" + it.attrs.size + " bytes)"
+                    }
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle(path)
+                        .setItems(labels.toTypedArray()) { _, index ->
+                            when (index) {
+                                0 -> browse(path.trimEnd('/').substringBeforeLast('/', "").ifEmpty { "/" })
+                                1 -> {
+                                    directory.setText(path)
+                                    chosenFile = null
+                                    rawName.setText("")
+                                    destinationLabel.text = "โฟลเดอร์: $path"
+                                    prefs.edit().putString("directory", path).apply()
+                                }
+                                else -> {
+                                    val item = entries[index - 2]
+                                    if (item.attrs.isDir) browse(path.trimEnd('/') + "/" + item.filename)
+                                    else {
+                                        directory.setText(path)
+                                        chosenFile = item.filename
+                                        rawName.setText(item.filename)
+                                        destinationLabel.text = path.trimEnd('/') + "/" + item.filename + "\n" + item.attrs.size + " bytes"
+                                        prefs.edit().putString("directory", path).apply()
+                                    }
+                                }
+                            }
+                        }.setNegativeButton("ยกเลิก", null).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { if (!isDestroyed) connectionLabel.text = "เชื่อมต่อไม่สำเร็จ: " + e.message }
+            } finally {
+                session?.disconnect()
+                session = null
+                runOnUiThread { running = false }
+            }
+        }.start()
     }
 
     private fun name(uri: Uri): String =
@@ -115,9 +210,11 @@ class NetworkVerifyActivity : Activity() {
 
     private fun beginRaw(mode: Int) {
         if (running) return
+        if (mode == 1 && chosenFile == null) { report.text = "เลือก IMG ปลายทางจาก NAS ก่อน"; return }
         val devices = usbManager.deviceList.values.filter { UsbRawDevice.isSupportedMassStorage(it) }
         if (devices.size != 1) { report.text = "กรุณาเสียบ Flash Drive ต้นฉบับเพียงตัวเดียว"; return }
         val device = devices.single()
+        selected.text = "USB: " + (device.productName ?: device.deviceName)
         if (!usbManager.hasPermission(device)) {
             val intent = Intent("com.pcopi.usbimager.NETWORK_USB_PERMISSION").setPackage(packageName)
             usbManager.requestPermission(device, android.app.PendingIntent.getBroadcast(this, 57, intent,
@@ -211,11 +308,12 @@ class NetworkVerifyActivity : Activity() {
         val u = user.text.toString().trim()
         val pw = password.text.toString()
         val trusted = key.text.toString().trim()
-        val dir = directory.text.toString().trim().trimEnd('/')
+        val dir = directory.text.toString().trim().trimEnd('/').ifEmpty { "/" }
         val input = sources.toList()
         val mode = rawMode
         rawMode = 0
         val filename = rawName.text.toString().trim()
+        val selectedRemote = chosenFile
         if (h.isEmpty() || p == null || p !in 1..65535 || u.isEmpty() || trusted.isEmpty() ||
             !dir.startsWith("/") || dir.any { it.code < 32 } || (mode == 0 && input.isEmpty())) {
             report.text = "กรุณากรอกข้อมูล SSH, trusted host key, โฟลเดอร์ และเลือกไฟล์"
@@ -225,12 +323,12 @@ class NetworkVerifyActivity : Activity() {
         cancelled.set(false)
         start.isEnabled = false
         pick.isEnabled = false
-        password.text.clear()
+        // Password stays in memory for this screen only; never persisted.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         report.text = "เริ่มตรวจสอบ " + java.util.Date() + "\n"
         Thread {
             try {
-                val names = input.associateBy { name(it) }
+                val names = if (mode == 0 && selectedRemote != null && input.size == 1) mapOf(selectedRemote to input.single()) else input.associateBy { name(it) }
                 require(names.size == input.size) { "Duplicate source names" }
                 require(names.keys.all { it.endsWith(".img", true) && '/' !in it && '\\' !in it && it.none { c -> c.code < 32 } }) { "Select IMG files with valid names" }
                 val jsch = JSch()
@@ -252,7 +350,7 @@ class NetworkVerifyActivity : Activity() {
                 }
                 val remote = sftp.ls(dir).filter { !it.attrs.isDir && it.filename.endsWith(".img", true) }.associateBy { it.filename }
                 var failures = 0
-                val extra = remote.keys - names.keys
+                val extra = if (selectedRemote != null && input.size == 1) emptySet<String>() else remote.keys - names.keys
                 for (n in extra.sorted()) { append("EXTRA: $n"); failures++ }
                 for ((n, uri) in names.toSortedMap()) {
                     checkCancel()
