@@ -11,8 +11,8 @@ android {
         applicationId = "com.pcopi.usbimager"
         minSdk = 26
         targetSdk = 35
-        versionCode = 65
-        versionName = "0.2.55-preview"
+        versionCode = 66
+        versionName = "0.2.56-preview"
     }
 
 
@@ -64,6 +64,7 @@ android {
 }
 
 dependencies {
+    implementation("com.github.mwiede:jsch:0.2.21")
     // CI builds a patched libaums AAR with:
     // - SCSI Request Sense buffer overflow fix
     // - bounded low-level USB transfer timeout
