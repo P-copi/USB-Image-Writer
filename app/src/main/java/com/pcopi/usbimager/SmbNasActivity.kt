@@ -87,10 +87,18 @@ class SmbNasActivity : Activity() {
                 .setItems(arrayOf("Quick: MBR + ตัวอย่าง P1/P2", "Standard: P1/P2 ทั้งหมด + EXT header", "Deep: SHA-256 P3 ทั้งพาร์ทิชันก่อน")) { _, i -> compareLevel = i; verify() }.show()
             else verify()
         }
+        button("ตรวจ Compact IMG ทั้งไฟล์ / USB prefix") { verifyPrefix() }
         button("สร้าง Full Raw IMG ใหม่บน NAS") { backupDialog() }
         button("ยกเลิกงาน") { stop.set(true) }
         progress = label("")
         report = label("").apply { setTextIsSelectable(true) }
+        button("ประวัติรายงาน (50 ล่าสุด)") {
+            val files = java.io.File(filesDir,"smb_reports").listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+            if(files.isEmpty()) show("ยังไม่มีรายงาน")
+            else AlertDialog.Builder(this).setTitle("ประวัติรายงาน").setItems(files.map {
+                java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.US).format(java.util.Date(it.lastModified()))
+            }.toTypedArray()) { _, i -> show(runCatching { files[i].readText() }.getOrDefault("อ่านรายงานไม่ได้")) }.show()
+        }
         button("ดู Crash Log ล่าสุด") { show(runCatching { openFileInput("smb_last_crash.txt").bufferedReader().use { it.readText() } }.getOrDefault("ยังไม่มี Crash Log")) }
         button("คัดลอกรายงาน") {
             (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
@@ -115,6 +123,19 @@ class SmbNasActivity : Activity() {
         }.start()
     }
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
+    private fun saveReport(s: String) {
+        val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
+        val body = "USB Image Writer v0.2.64\n$stamp\n" + s
+        val dir = java.io.File(filesDir,"smb_reports")
+        val saved = runCatching {
+            require(dir.exists() || dir.mkdirs())
+            val target = java.io.File(dir, "report-" + java.util.UUID.randomUUID() + ".txt")
+            target.writeText(body)
+            dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(50)?.forEach { it.delete() }
+            target.name
+        }
+        show(body + "\n" + saved.fold({ "Saved locally: $it" }, { "Report save failed: " + it.message }))
+    }
     private fun check() { require(!stop.get()) { "Cancelled" } }
     private fun connect() {
         if (busy) return
@@ -265,7 +286,7 @@ class SmbNasActivity : Activity() {
                         require(size < capacity) { "NAS IMG larger than USB" }
                         val result = compactCompare(device,f,size,capacity,compareLevel)
                         check(); require(f.length()==size && f.lastModified()==modified) { "NAS file changed" }
-                        show(result); return@task
+                        saveReport(result); return@task
                     }
                 }
                 val a = if (device != null) hashUsb(device,size) else
@@ -274,10 +295,46 @@ class SmbNasActivity : Activity() {
                 val b = f.inputStream.use { hashStream(it,size,"NAS") }
                 check()
                 require(f.length() == size && f.lastModified() == modified) { "NAS file changed" }
-                show((if (a == b) "PASS" else "FAIL") + "\nBytes: $size\nSource: " + a.second + "\nNAS: " + b.second)
+                saveReport((if (a == b) "PASS" else "FAIL") + "\nBytes: $size\nSource: " + a.second + "\nNAS: " + b.second)
             }
         }
     }
+    private fun verifyPrefix() {
+        val ctx=context ?: return show("เชื่อมต่อ NAS ก่อน")
+        val path=remote ?: return show("เลือก IMG ปลายทางก่อน")
+        val d=usbSelected ?: return show("เลือก Flash Drive ก่อน")
+        task {
+            require(!UsbOperationService.snapshot.running && !UsbBackupService.snapshot.running) { "USB busy" }
+            require(usb.deviceList.values.any { it.deviceId==d.deviceId && it.deviceName==d.deviceName }) { "USB detached" }
+            SmbFile(path,ctx).use { f ->
+                val size=f.length(); val modified=f.lastModified()
+                val usbHash=UsbRawDevice.open(usb,d).use { raw ->
+                    raw.init()
+                    val block=raw.blockSize
+                    require(block==512 && size>0 && size<=raw.capacityBytes && size%block==0L) { "Unsupported prefix size or geometry" }
+                    val md=MessageDigest.getInstance("SHA-256")
+                    val buffer=ByteArray(65536)
+                    var pos=0L; var last=0L
+                    while(pos<size) {
+                        check()
+                        val n=minOf(buffer.size.toLong(),size-pos).toInt()
+                        val bytes=if(n==buffer.size) buffer else ByteArray(n)
+                        raw.blockDevice.read(pos/block,java.nio.ByteBuffer.wrap(bytes))
+                        md.update(bytes,0,n); pos+=n
+                        if(pos-last>=8388608 || pos==size) { tick("USB prefix",pos,size); last=pos }
+                    }
+                    hex(md)
+                }
+                val nas=f.inputStream.use { hashStream(it,size,"NAS whole IMG") }
+                check()
+                require(nas.first==size && f.length()==size && f.lastModified()==modified) { "NAS size or timestamp changed" }
+                saveReport((if(usbHash==nas.second) "MATCH: WHOLE IMG / USB PREFIX" else "DIFFER: WHOLE IMG / USB PREFIX") +
+                    "\nREAD ONLY\nNAS: $path\nBytes compared: $size\nUSB prefix SHA-256: $usbHash\nNAS whole IMG SHA-256: " + nas.second +
+                    "\nUSB bytes beyond IMG not checked. Not a boot test. Modified compact layouts may legitimately differ.")
+            }
+        }
+    }
+
     private fun compactCompare(d: android.hardware.usb.UsbDevice, f: SmbFile, size: Long, capacity: Long, level: Int): String {
         val log = StringBuilder("COMPACT CANDIDATE / READ ONLY\nUSB: $capacity bytes\nNAS: $size bytes\n")
         var differences = 0
@@ -480,7 +537,7 @@ class SmbNasActivity : Activity() {
                             require(!final.exists()) { "Destination exists; partial retained" }
                             temp.renameTo(final,false)
                             require(final.exists() && final.length() == a.first) { "Publish failed" }
-                            show("PASS FULL RAW\n" + final.path + "\nBytes: " + a.first + "\nSHA-256: " + a.second)
+                            saveReport("PASS FULL RAW\n" + final.path + "\nBytes: " + a.first + "\nSHA-256: " + a.second)
                         }
                     }
                 }
