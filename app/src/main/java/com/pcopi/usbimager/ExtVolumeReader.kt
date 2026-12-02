@@ -12,7 +12,8 @@ import java.util.Locale
  * Unsupported/inconsistent metadata fails closed instead of guessing.
  */
 class ExtVolumeReader(
-    private val raw: UsbRawDevice,
+    private val sectorBytes: Int,
+    private val sectorRead: (Long, ByteArray) -> Unit,
     private val firstLba: Long,
     private val lastLba: Long
 ) {
@@ -28,7 +29,7 @@ class ExtVolumeReader(
         val flags: Long, val blockBytes: ByteArray
     )
 
-    private val sectorBytes = raw.blockSize
+    constructor(raw: UsbRawDevice, firstLba: Long, lastLba: Long) : this(raw.blockSize, { lba, data -> raw.blockDevice.read(lba, ByteBuffer.wrap(data)) }, firstLba, lastLba)
     private val partitionBytes = (lastLba-firstLba+1L)*sectorBytes.toLong()
     private val diskCache = LinkedHashMap<Long, ByteArray>(128,0.75f,true)
     private val sb = readBytes(1024L,1024)
@@ -133,6 +134,22 @@ class ExtVolumeReader(
         if(data.count{it==0.toByte()}>data.size/8)
             throw IOException("เป็นไฟล์ไบนารี ไม่ใช่ไฟล์ข้อความ")
         return String(data,Charsets.UTF_8)
+    }
+
+    fun fileSha256(inodeNumber: Long, maxBytes: Long = 128L*1024*1024, check: () -> Unit): String {
+        val inode = readInode(inodeNumber)
+        require((inode.mode and 0xf000)==0x8000 && (inode.flags and 0x800L)==0L && inode.size<=maxBytes) { "Unsupported file" }
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        var left = inode.size
+        var logical = 0L
+        while(left>0) {
+            check()
+            val n = minOf(left,bs.toLong()).toInt()
+            val physical = physicalBlock(inode,logical++)
+            md.update(if(physical==0L) ByteArray(n) else readFsBlock(physical),0,n)
+            left -= n
+        }
+        return md.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 
     fun auditRegularFile(inodeNumber:Long, maxBytes:Long=32L*1024*1024):Boolean {
@@ -409,7 +426,7 @@ class ExtVolumeReader(
         var last:Exception?=null
         for(attempt in 0..2) {
             try {
-                raw.blockDevice.read(lba,ByteBuffer.wrap(data))
+                sectorRead(lba,data)
                 if(diskCache.size>=256){
                     val iter=diskCache.entries.iterator()
                     if(iter.hasNext()){iter.next();iter.remove()}

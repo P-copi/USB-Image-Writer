@@ -36,6 +36,7 @@ class SmbNasActivity : Activity() {
     private var local: Uri? = null
     private var usbSelected: android.hardware.usb.UsbDevice? = null
     private var busy = false
+    private var compareLevel = 1
     private val stop = AtomicBoolean(false)
     private val usb by lazy { getSystemService(USB_SERVICE) as UsbManager }
     private val prefs by lazy { getSharedPreferences("smb_nas", MODE_PRIVATE) }
@@ -71,7 +72,12 @@ class SmbNasActivity : Activity() {
             }, 59)
         }
         button("เลือก Flash Drive (Full Raw)") { selectUsb() }
-        button("ตรวจสอบ SHA-256") { verify() }
+        button("ตรวจสอบ SHA-256 / Compact Compare") {
+            if (!busy && usbSelected != null) AlertDialog.Builder(this)
+                .setTitle("เลือกระดับการตรวจสอบ")
+                .setItems(arrayOf("Quick: MBR + ตัวอย่าง P1/P2", "Standard: P1/P2 ทั้งหมด + EXT header", "Deep: เพิ่ม SHA-256 ไฟล์ EXT ที่รองรับ")) { _, i -> compareLevel = i; verify() }.show()
+            else verify()
+        }
         button("สร้าง Full Raw IMG ใหม่บน NAS") { backupDialog() }
         button("ยกเลิกงาน") { stop.set(true) }
         progress = label("")
@@ -185,7 +191,15 @@ class SmbNasActivity : Activity() {
             show("อนุญาต USB แล้วกดเลือกอีกครั้ง"); return
         }
         usbSelected = d; local = null
-        source.text = "USB Full Raw: " + (d.productName ?: d.deviceName)
+        source.text = "USB: " + (d.productName ?: d.deviceName)
+        task {
+            require(!UsbOperationService.snapshot.running && !UsbBackupService.snapshot.running) { "USB busy" }
+            UsbRawDevice.open(usb,d).use { raw ->
+                raw.init()
+                val bytes = raw.capacityBytes
+                runOnUiThread { source.text = "USB: " + (d.productName ?: d.deviceName) + "\n" + bytes + " bytes" }
+            }
+        }
     }
     private fun hex(md: MessageDigest) = md.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
     private fun tick(stage: String, count: Long, total: Long) = runOnUiThread {
@@ -231,6 +245,16 @@ class SmbNasActivity : Activity() {
         task {
             SmbFile(path,ctx).use { f ->
                 val size = f.length(); val modified = f.lastModified()
+                if (device != null) {
+                    require(!UsbOperationService.snapshot.running && !UsbBackupService.snapshot.running) { "USB busy" }
+                    val capacity = UsbRawDevice.open(usb,device).use { it.init(); it.capacityBytes }
+                    if (capacity != size) {
+                        require(size < capacity) { "NAS IMG larger than USB" }
+                        val result = compactCompare(device,f,size,capacity,compareLevel)
+                        check(); require(f.length()==size && f.lastModified()==modified) { "NAS file changed" }
+                        show(result); return@task
+                    }
+                }
                 val a = if (device != null) hashUsb(device,size) else
                     contentResolver.openInputStream(uri!!)?.use { hashStream(it,size,"ต้นทาง") } ?: error("Cannot read source")
                 require(a.first == size) { "Size mismatch" }
@@ -241,6 +265,101 @@ class SmbNasActivity : Activity() {
             }
         }
     }
+    private fun compactCompare(d: android.hardware.usb.UsbDevice, f: SmbFile, size: Long, capacity: Long, level: Int): String {
+        val log = StringBuilder("COMPACT CANDIDATE / READ ONLY\nUSB: $capacity bytes\nNAS: $size bytes\n")
+        var differences = 0
+        var incomplete = 0
+        fun result(label: String, ok: Boolean) {
+            log.append(if(ok) "MATCH: " else "DIFFER: ").append(label).append('\n')
+            if(!ok) differences++
+        }
+        UsbRawDevice.open(usb,d).use { raw ->
+            raw.init()
+            require(raw.blockSize == 512 && raw.capacityBytes == capacity && size % 512 == 0L) { "Unsupported geometry" }
+            jcifs.smb.SmbRandomAccessFile(f,"r").use { img ->
+                fun readUsb(lba: Long, bytes: ByteArray) {
+                    check(); require(lba >= 0 && lba <= capacity/512 - bytes.size/512)
+                    raw.blockDevice.read(lba,java.nio.ByteBuffer.wrap(bytes))
+                }
+                fun readNas(lba: Long, bytes: ByteArray) {
+                    check(); require(lba >= 0 && lba <= size/512 - bytes.size/512)
+                    img.seek(lba*512); img.readFully(bytes)
+                }
+                fun u32(b: ByteArray,p: Int): Long = (0..3).fold(0L) { a,i -> a or ((b[p+i].toLong() and 255L) shl (8*i)) }
+                fun parts(b: ByteArray, total: Long): List<Pair<Long,Long>> {
+                    require((b[510].toInt() and 255)==85 && (b[511].toInt() and 255)==170) { "Invalid MBR" }
+                    require(b.sliceArray(494..509).all { it==0.toByte() }) { "Unexpected P4" }
+                    val p = (0..2).map { i ->
+                        val at=446+i*16
+                        require((b[at+4].toInt() and 255)==131) { "Unsupported partition type" }
+                        val start=u32(b,at+8); val count=u32(b,at+12)
+                        require(start>0 && count>0 && start<=total/512-count) { "Partition out of bounds" }
+                        start to count
+                    }
+                    require(p.zipWithNext().all { (a,b) -> a.first+a.second<=b.first }) { "Overlapping partitions" }
+                    return p
+                }
+                val a=ByteArray(512); val b=ByteArray(512)
+                readUsb(0,a); readNas(0,b)
+                val pa=parts(a,capacity); val pb=parts(b,size)
+                require(pa.take(2)==pb.take(2) && pa[2].first==pb[2].first && pb[2].second<=pa[2].second) { "Not recognized compact layout" }
+                result("MBR boot code",a.copyOfRange(0,446).contentEquals(b.copyOfRange(0,446)))
+                log.append("P1/P2 geometry matches; P3 sectors: ").append(pa[2].second).append(" -> ").append(pb[2].second).append('\n')
+                for(i in 0..1) {
+                    val (start,count)=pa[i]
+                    val mdA=MessageDigest.getInstance("SHA-256"); val mdB=MessageDigest.getInstance("SHA-256")
+                    val ranges=if(level==0) listOf(0L,count/2,count-1).distinct().map { it to 1L } else listOf(0L to count)
+                    for((offset,length) in ranges) {
+                        var pos=0L
+                        while(pos<length) {
+                            val n=minOf(512L,length-pos).toInt()*512
+                            val x=ByteArray(n); val y=ByteArray(n)
+                            readUsb(start+offset+pos,x); readNas(start+offset+pos,y)
+                            mdA.update(x); mdB.update(y); pos+=n/512
+                            tick("P"+(i+1),pos*512,length*512)
+                        }
+                    }
+                    val ha=hex(mdA); val hb=hex(mdB)
+                    result("P"+(i+1)+(if(level==0) " sampled" else " full SHA-256"),ha==hb)
+                    log.append("USB: $ha\nNAS: $hb\n")
+                }
+                val x=ExtVolumeReader(512,::readUsb,pa[2].first,pa[2].first+pa[2].second-1)
+                val y=ExtVolumeReader(512,::readNas,pb[2].first,pb[2].first+pb[2].second-1)
+                result("P3 EXT filesystem type and block size",x.usage.fs==y.usage.fs && x.usage.blockSize==y.usage.blockSize)
+                log.append("P3 EXT bytes: ").append(x.usage.sizeBytes).append(" -> ").append(y.usage.sizeBytes).append('\n')
+                if(level==2) {
+                    require(x.usage.warning.isBlank() && y.usage.warning.isBlank()) { "EXT warnings; file audit not reliable" }
+                    var files=0
+                    fun walk(ix: Long,iy: Long,path: String,depth: Int) {
+                        check(); require(depth<=8 && files<2000) { "Audit limit" }
+                        val lx=x.list(ix); val ly=y.list(iy)
+                        require(lx.size<600 && ly.size<600) { "Directory listing limit" }
+                        val mx=lx.associateBy { it.name }; val my=ly.associateBy { it.name }
+                        result("P3 directory $path",mx.keys==my.keys)
+                        for(n in mx.keys.intersect(my.keys).sorted()) {
+                            val ex=mx.getValue(n); val ey=my.getValue(n)
+                            if(ex.directory && ey.directory) walk(ex.inode,ey.inode,"$path/$n",depth+1)
+                            else if(!ex.directory && !ey.directory) {
+                                files++; require(files<=2000)
+                                try {
+                                    val hx=x.fileSha256(ex.inode,check=::check)
+                                    val hy=y.fileSha256(ey.inode,check=::check)
+                                    result("$path/$n",ex.size==ey.size && hx==hy)
+                                } catch(err: Exception) { check(); incomplete++; log.append("SKIP: $path/$n: ").append(err.message).append('\n') }
+                            } else result("$path/$n type",false)
+                        }
+                    }
+                    walk(2,2,"P3",0)
+                    log.append("P3 files attempted: $files\n")
+                }
+            }
+        }
+        log.append("Differences: $differences; skipped: $incomplete\n")
+        log.append(if(differences>0) "DIFFERENCES FOUND" else if(incomplete>0) "PARTIAL MATCH / INCOMPLETE" else "MATCH IN CHECKED SCOPE ONLY")
+        log.append("\nNot a whole-image SHA match or boot test. P1 config file not separately parsed.")
+        return log.toString()
+    }
+
     private fun backupDialog() {
         if (busy) return
         val ctx = context ?: return show("เชื่อมต่อ NAS ก่อน")
