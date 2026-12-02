@@ -21,6 +21,7 @@ import java.util.Properties
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SmbNasActivity : Activity() {
+    companion object { private val crashHandlerInstalled = AtomicBoolean(false) }
     private lateinit var host: EditText
     private lateinit var user: EditText
     private lateinit var password: EditText
@@ -43,6 +44,14 @@ class SmbNasActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        if (crashHandlerInstalled.compareAndSet(false,true)) {
+        val app = applicationContext
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try { app.openFileOutput("smb_last_crash.txt", MODE_PRIVATE).use { it.write((thread.name + "\n" + android.util.Log.getStackTraceString(error)).take(16000).toByteArray()) } } catch (_: Throwable) {}
+            previousHandler?.uncaughtException(thread,error)
+        }
+        }
         val scroll = ScrollView(this)
         ToolkitUi.applySafeInsets(scroll, this)
         val layout = ToolkitUi.column(this)
@@ -82,6 +91,7 @@ class SmbNasActivity : Activity() {
         button("ยกเลิกงาน") { stop.set(true) }
         progress = label("")
         report = label("").apply { setTextIsSelectable(true) }
+        button("ดู Crash Log ล่าสุด") { show(runCatching { openFileInput("smb_last_crash.txt").bufferedReader().use { it.readText() } }.getOrDefault("ยังไม่มี Crash Log")) }
         button("คัดลอกรายงาน") {
             (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
                 .setPrimaryClip(android.content.ClipData.newPlainText("SMB report", report.text))
@@ -98,7 +108,9 @@ class SmbNasActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Thread {
             try { work() }
-            catch (e: Exception) { show("INCOMPLETE / NOT PASS: " + (e.message ?: e.javaClass.simpleName)) }
+            catch (e: Exception) { show("INCOMPLETE / NOT PASS: " + android.util.Log.getStackTraceString(e).take(12000)) }
+            catch (e: OutOfMemoryError) { show("INCOMPLETE / NOT PASS: OutOfMemoryError") }
+            catch (e: LinkageError) { show("INCOMPLETE / NOT PASS: " + e.javaClass.name + ": " + e.message) }
             finally { runOnUiThread { busy = false; window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } }
         }.start()
     }
@@ -281,7 +293,8 @@ class SmbNasActivity : Activity() {
             var img = jcifs.smb.SmbRandomAccessFile(f,"r")
             var retries = 0
             var cacheStart = -1L
-            var cache = ByteArray(0)
+            val cache = ByteArray(65536)
+            var cacheLength = 0
             val started = android.os.SystemClock.elapsedRealtime()
             var lastProgress = 0L
             fun progressRange(stage: String, done: Long, total: Long) {
@@ -299,13 +312,15 @@ class SmbNasActivity : Activity() {
                 fun readNas(lba: Long, bytes: ByteArray) {
                     check(); require(lba >= 0 && lba <= size/512 - bytes.size/512)
                     val offset = lba*512
-                    if(cacheStart>=0 && offset>=cacheStart && offset-cacheStart<=cache.size-bytes.size) {
+                    if(cacheStart>=0 && offset>=cacheStart && offset-cacheStart<=cacheLength-bytes.size) {
                         cache.copyInto(bytes,0,(offset-cacheStart).toInt(),(offset-cacheStart).toInt()+bytes.size)
                         return
                     }
-                    val start = if(bytes.size<=262144) (offset/262144)*262144 else offset
-                    val length = minOf(size-start,maxOf(262144L,offset-start+bytes.size)).toInt()
-                    val buffer = ByteArray(length)
+                    val start = offset
+                    val length = minOf(size-start,65536L).toInt()
+                    require(bytes.size<=length)
+                    cacheStart = -1L
+                    cacheLength = 0
                     var failure: Exception? = null
                     for(attempt in 0..3) {
                         check()
@@ -318,9 +333,9 @@ class SmbNasActivity : Activity() {
                                 require(f.length()==size && f.lastModified()==initialModified) { "NAS file changed" }
                                 img=jcifs.smb.SmbRandomAccessFile(f,"r")
                             }
-                            img.seek(start); img.readFully(buffer)
-                            cacheStart=start; cache=buffer
-                            buffer.copyInto(bytes,0,(offset-start).toInt(),(offset-start).toInt()+bytes.size)
+                            img.seek(start); img.readFully(cache,0,length)
+                            cacheStart=start; cacheLength=length
+                            cache.copyInto(bytes,0,0,bytes.size)
                             return
                         } catch(e: Exception) { failure=e; check() }
                     }
@@ -374,10 +389,11 @@ class SmbNasActivity : Activity() {
                     val ha=MessageDigest.getInstance("SHA-256")
                     val hb=MessageDigest.getInstance("SHA-256")
                     var pos=0L
+                    val usbChunk=ByteArray(65536); val nasChunk=ByteArray(65536)
                     while(pos<count) {
                         check()
-                        val n=minOf(512L,count-pos).toInt()*512
-                        val aa=ByteArray(n); val bb=ByteArray(n)
+                        val n=minOf(128L,count-pos).toInt()*512
+                        val aa=if(n==65536) usbChunk else ByteArray(n); val bb=if(n==65536) nasChunk else ByteArray(n)
                         readUsb(start+pos,aa); readNas(start+pos,bb)
                         ha.update(aa); hb.update(bb); pos+=n/512
                         progressRange("P3 full SHA-256",pos*512,count*512)
