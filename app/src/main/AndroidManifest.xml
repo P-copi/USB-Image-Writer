@@ -26,6 +26,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".SmbNasActivity" android:exported="false" />
         <activity android:name=".NetworkVerifyActivity" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="false" android:screenOrientation="portrait" />
         <activity android:name=".BackupActivity" android:exported="false" />\n        <activity android:name=".SmartCloneActivity" android:exported="false" />

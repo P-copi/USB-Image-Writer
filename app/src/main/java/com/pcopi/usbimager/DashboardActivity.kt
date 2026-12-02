@@ -106,8 +106,8 @@ class DashboardActivity : Activity() {
 
         val network = ToolkitUi.card(this).apply {
             addView(ToolkitUi.text(this@DashboardActivity, "ตรวจสอบ Image บน NAS", 17f, ToolkitUi.INK, true))
-            addView(ToolkitUi.text(this@DashboardActivity, "LAN • SHA-256 • ตรวจหลายไฟล์ • Read Only", 13f, ToolkitUi.SUB))
-            setOnClickListener { startActivity(Intent(this@DashboardActivity, NetworkVerifyActivity::class.java)) }
+            addView(ToolkitUi.text(this@DashboardActivity, "SMB • เลือกไฟล์ NAS • SHA-256", 13f, ToolkitUi.SUB))
+            setOnClickListener { startActivity(Intent(this@DashboardActivity, SmbNasActivity::class.java)) }
         }
         root.addView(network, ToolkitUi.margin(this, 12))
         val note = ToolkitUi.card(this)

@@ -11,8 +11,8 @@ android {
         applicationId = "com.pcopi.usbimager"
         minSdk = 26
         targetSdk = 35
-        versionCode = 68
-        versionName = "0.2.58-preview"
+        versionCode = 69
+        versionName = "0.2.59-preview"
     }
 
 
@@ -64,6 +64,7 @@ android {
 }
 
 dependencies {
+    implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
     implementation("com.github.mwiede:jsch:0.2.21")
     // CI builds a patched libaums AAR with:
     // - SCSI Request Sense buffer overflow fix
