@@ -75,7 +75,7 @@ class SmbNasActivity : Activity() {
         button("ตรวจสอบ SHA-256 / Compact Compare") {
             if (!busy && usbSelected != null) AlertDialog.Builder(this)
                 .setTitle("เลือกระดับการตรวจสอบ")
-                .setItems(arrayOf("Quick: MBR + ตัวอย่าง P1/P2", "Standard: P1/P2 ทั้งหมด + EXT header", "Deep: เพิ่ม SHA-256 ไฟล์ EXT ที่รองรับ")) { _, i -> compareLevel = i; verify() }.show()
+                .setItems(arrayOf("Quick: MBR + ตัวอย่าง P1/P2", "Standard: P1/P2 ทั้งหมด + EXT header", "Deep: SHA-256 P3 ทั้งพาร์ทิชันก่อน")) { _, i -> compareLevel = i; verify() }.show()
             else verify()
         }
         button("สร้าง Full Raw IMG ใหม่บน NAS") { backupDialog() }
@@ -119,7 +119,8 @@ class SmbNasActivity : Activity() {
                 setProperty("jcifs.smb.client.minVersion", "SMB202")
                 setProperty("jcifs.smb.client.maxVersion", "SMB311")
                 setProperty("jcifs.smb.client.signingEnforced", "true")
-                setProperty("jcifs.smb.client.responseTimeout", "30000")
+                setProperty("jcifs.smb.client.responseTimeout", "60000")
+                setProperty("jcifs.smb.client.soTimeout", "90000")
                 setProperty("jcifs.smb.client.connTimeout", "15000")
             }
             val ctx = BaseContext(PropertyConfiguration(props)).withCredentials(NtlmPasswordAuthenticator("", u, pw))
@@ -276,14 +277,54 @@ class SmbNasActivity : Activity() {
         UsbRawDevice.open(usb,d).use { raw ->
             raw.init()
             require(raw.blockSize == 512 && raw.capacityBytes == capacity && size % 512 == 0L) { "Unsupported geometry" }
-            jcifs.smb.SmbRandomAccessFile(f,"r").use { img ->
+            val initialModified = f.lastModified()
+            var img = jcifs.smb.SmbRandomAccessFile(f,"r")
+            var retries = 0
+            var cacheStart = -1L
+            var cache = ByteArray(0)
+            val started = android.os.SystemClock.elapsedRealtime()
+            var lastProgress = 0L
+            fun progressRange(stage: String, done: Long, total: Long) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if(now-lastProgress<500 && done!=total) return
+                lastProgress=now
+                val seconds=(now-started).coerceAtLeast(1)/1000.0
+                runOnUiThread { if(!isDestroyed) progress.text = "$stage: $done / $total bytes (" + (done.toDouble()*100/total).toInt() + "%) • " + "%.1f".format(done/seconds/1048576) + " MiB/s • " + seconds.toInt() + "s • retry $retries" }
+            }
+            try {
                 fun readUsb(lba: Long, bytes: ByteArray) {
                     check(); require(lba >= 0 && lba <= capacity/512 - bytes.size/512)
                     raw.blockDevice.read(lba,java.nio.ByteBuffer.wrap(bytes))
                 }
                 fun readNas(lba: Long, bytes: ByteArray) {
                     check(); require(lba >= 0 && lba <= size/512 - bytes.size/512)
-                    img.seek(lba*512); img.readFully(bytes)
+                    val offset = lba*512
+                    if(cacheStart>=0 && offset>=cacheStart && offset-cacheStart<=cache.size-bytes.size) {
+                        cache.copyInto(bytes,0,(offset-cacheStart).toInt(),(offset-cacheStart).toInt()+bytes.size)
+                        return
+                    }
+                    val start = if(bytes.size<=262144) (offset/262144)*262144 else offset
+                    val length = minOf(size-start,maxOf(262144L,offset-start+bytes.size)).toInt()
+                    val buffer = ByteArray(length)
+                    var failure: Exception? = null
+                    for(attempt in 0..3) {
+                        check()
+                        try {
+                            if(attempt>0) {
+                                retries++
+                                runCatching { img.close() }
+                                Thread.sleep(500L*attempt)
+                                check()
+                                require(f.length()==size && f.lastModified()==initialModified) { "NAS file changed" }
+                                img=jcifs.smb.SmbRandomAccessFile(f,"r")
+                            }
+                            img.seek(start); img.readFully(buffer)
+                            cacheStart=start; cache=buffer
+                            buffer.copyInto(bytes,0,(offset-start).toInt(),(offset-start).toInt()+bytes.size)
+                            return
+                        } catch(e: Exception) { failure=e; check() }
+                    }
+                    throw java.io.IOException("SMB read failed at byte $offset after retries",failure)
                 }
                 fun u32(b: ByteArray,p: Int): Long = (0..3).fold(0L) { a,i -> a or ((b[p+i].toLong() and 255L) shl (8*i)) }
                 fun parts(b: ByteArray, total: Long): List<Pair<Long,Long>> {
@@ -316,7 +357,7 @@ class SmbNasActivity : Activity() {
                             val x=ByteArray(n); val y=ByteArray(n)
                             readUsb(start+offset+pos,x); readNas(start+offset+pos,y)
                             mdA.update(x); mdB.update(y); pos+=n/512
-                            tick("P"+(i+1),pos*512,length*512)
+                            progressRange("P"+(i+1),pos*512,length*512)
                         }
                     }
                     val ha=hex(mdA); val hb=hex(mdB)
@@ -327,7 +368,27 @@ class SmbNasActivity : Activity() {
                 val y=ExtVolumeReader(512,::readNas,pb[2].first,pb[2].first+pb[2].second-1)
                 result("P3 EXT filesystem type and block size",x.usage.fs==y.usage.fs && x.usage.blockSize==y.usage.blockSize)
                 log.append("P3 EXT bytes: ").append(x.usage.sizeBytes).append(" -> ").append(y.usage.sizeBytes).append('\n')
-                if(level==2) {
+                var p3RawMatch = false
+                if(level==2 && pa[2].second==pb[2].second) {
+                    val (start,count)=pa[2]
+                    val ha=MessageDigest.getInstance("SHA-256")
+                    val hb=MessageDigest.getInstance("SHA-256")
+                    var pos=0L
+                    while(pos<count) {
+                        check()
+                        val n=minOf(512L,count-pos).toInt()*512
+                        val aa=ByteArray(n); val bb=ByteArray(n)
+                        readUsb(start+pos,aa); readNas(start+pos,bb)
+                        ha.update(aa); hb.update(bb); pos+=n/512
+                        progressRange("P3 full SHA-256",pos*512,count*512)
+                    }
+                    val aHash=hex(ha); val bHash=hex(hb)
+                    p3RawMatch=aHash==bHash
+                    result("P3 full SHA-256",p3RawMatch)
+                    log.append("USB: $aHash\nNAS: $bHash\n")
+                    if(p3RawMatch) log.append("P3 file walk unnecessary: all partition bytes match\n")
+                }
+                if(level==2 && !p3RawMatch) {
                     require(x.usage.warning.isBlank() && y.usage.warning.isBlank()) { "EXT warnings; file audit not reliable" }
                     var files=0
                     fun walk(ix: Long,iy: Long,path: String,depth: Int) {
@@ -352,7 +413,8 @@ class SmbNasActivity : Activity() {
                     walk(2,2,"P3",0)
                     log.append("P3 files attempted: $files\n")
                 }
-            }
+                log.append("SMB read retries: $retries\n")
+            } finally { runCatching { img.close() } }
         }
         log.append("Differences: $differences; skipped: $incomplete\n")
         log.append(if(differences>0) "DIFFERENCES FOUND" else if(incomplete>0) "PARTIAL MATCH / INCOMPLETE" else "MATCH IN CHECKED SCOPE ONLY")
