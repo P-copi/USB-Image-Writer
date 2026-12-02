@@ -30,6 +30,9 @@ class NetworkVerifyActivity : Activity() {
     private val cancelled = AtomicBoolean(false)
     @Volatile private var session: com.jcraft.jsch.Session? = null
     private var running = false
+    private lateinit var rawName: EditText
+    private var rawMode = 0
+    private val usbManager by lazy { getSystemService(USB_SERVICE) as android.hardware.usb.UsbManager }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -66,6 +69,15 @@ class NetworkVerifyActivity : Activity() {
         root.addView(selected)
         start = Button(this).apply { text = "START VERIFY"; setOnClickListener { verify() } }
         root.addView(start)
+        rawName = field("ชื่อ Full Raw IMG บน NAS (เช่น arc.img)")
+        root.addView(Button(this).apply {
+            text = "USB → NAS: ตรวจ Full Raw IMG เดิม"
+            setOnClickListener { beginRaw(1) }
+        })
+        root.addView(Button(this).apply {
+            text = "USB → NAS: สร้าง Full Raw IMG + Verify"
+            setOnClickListener { beginRaw(2) }
+        })
         root.addView(Button(this).apply {
             text = "ยกเลิก"
             setOnClickListener { cancelled.set(true); Thread { session?.disconnect() }.start() }
@@ -101,6 +113,97 @@ class NetworkVerifyActivity : Activity() {
     private fun checkCancel() { if (cancelled.get()) error("Cancelled") }
     private fun append(s: String) = runOnUiThread { if (!isDestroyed) report.append(s + "\n") }
 
+    private fun beginRaw(mode: Int) {
+        if (running) return
+        val devices = usbManager.deviceList.values.filter { UsbRawDevice.isSupportedMassStorage(it) }
+        if (devices.size != 1) { report.text = "กรุณาเสียบ Flash Drive ต้นฉบับเพียงตัวเดียว"; return }
+        val device = devices.single()
+        if (!usbManager.hasPermission(device)) {
+            val intent = Intent("com.pcopi.usbimager.NETWORK_USB_PERMISSION").setPackage(packageName)
+            usbManager.requestPermission(device, android.app.PendingIntent.getBroadcast(this, 57, intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE))
+            report.text = "อนุญาต USB แล้วกดปุ่มเดิมอีกครั้ง"
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(if (mode == 1) "ตรวจ Full Raw Image" else "สร้าง Full Raw Image ใหม่")
+            .setMessage("USB: " + (device.productName ?: device.deviceName) + "\nอ่านอย่างเดียว • ไม่รองรับ Compact IMG ในโหมดนี้ • ห้ามถอด USB ระหว่างทำงาน")
+            .setNegativeButton("ยกเลิก", null)
+            .setPositiveButton("ยืนยัน") { _, _ -> rawMode = mode; verify() }.show()
+    }
+
+    private fun rawOperation(mode: Int, name: String, dir: String, ssh: com.jcraft.jsch.Session, sftp: ChannelSftp) {
+        require(name.endsWith(".img", true) && '/' !in name && '\\' !in name && name.none { it.code < 32 || it in "*?[]" }) { "Invalid IMG name" }
+        require(dir.none { it in "*?[]\\" }) { "Invalid folder" }
+        val device = usbManager.deviceList.values.filter { UsbRawDevice.isSupportedMassStorage(it) }.single()
+        val finalPath = "$dir/$name"
+        val tempPath = "$dir/.usb-image-" + java.util.UUID.randomUUID() + ".partial"
+        val existing = sftp.ls(dir).any { it.filename == name }
+        require(if (mode == 1) existing else !existing) { if (mode == 1) "IMG missing" else "Destination exists; no overwrite" }
+        UsbRawDevice.open(usbManager, device).use { usb ->
+            usb.init()
+            val size = usb.capacityBytes
+            val block = usb.blockSize
+            require(size > 0 && block > 0 && block <= 1024 * 1024 && size % block == 0L)
+            val target = if (mode == 1) finalPath else tempPath
+            if (mode == 1) {
+                val attrs = sftp.lstat(target)
+                require(!attrs.isLink && !attrs.isDir && attrs.size == size) { "Size differs or not Full Raw IMG" }
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray((256 * 1024 / block).coerceAtLeast(1) * block)
+            var offset = 0L
+            var last = -1
+            val output = if (mode == 2) sftp.put(tempPath, ChannelSftp.OVERWRITE) else null
+            try {
+                while (offset < size) {
+                    checkCancel()
+                    require(usbManager.deviceList.values.any { it.deviceName == device.deviceName && it.deviceId == device.deviceId }) { "USB detached" }
+                    val n = minOf(buffer.size.toLong(), size - offset).toInt()
+                    usb.blockDevice.read(offset / block, java.nio.ByteBuffer.wrap(buffer, 0, n))
+                    digest.update(buffer, 0, n)
+                    output?.write(buffer, 0, n)
+                    offset += n
+                    val percent = (offset.toDouble() / size * 100).toInt()
+                    if (percent != last && percent % 5 == 0) { append("USB: $percent% ($offset / $size)"); last = percent }
+                }
+            } finally { output?.close() }
+            checkCancel()
+            val local = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+            val before = sftp.lstat(target)
+            require(!before.isLink && !before.isDir && before.size == size) { "NAS size mismatch" }
+            val exec = ssh.openChannel("exec") as ChannelExec
+            val remote: String
+            try {
+                exec.setCommand("sha256sum < " + quote(target))
+                val stream = exec.inputStream
+                exec.connect(15000)
+                val out = stream.bufferedReader().use { it.readText() }.trim()
+                while (!exec.isClosed) { checkCancel(); Thread.sleep(50) }
+                require(exec.exitStatus == 0) { "Remote hash failed" }
+                remote = out.split(Regex("\\s+")).first().lowercase()
+            } finally { exec.disconnect() }
+            val after = sftp.lstat(target)
+            require(!after.isLink && after.size == size && after.mTime == before.mTime && remote == local) { "FAIL SHA-256 or file changed" }
+            checkCancel()
+            if (mode == 2) {
+                // POSIX hard link fails if destination exists; no overwrite even in a race.
+                // NTFS or server may reject links: fail closed and keep partial.
+                val publish = ssh.openChannel("exec") as ChannelExec
+                try {
+                    publish.setCommand("ln -T " + quote(tempPath) + " " + quote(finalPath))
+                    publish.connect(15000)
+                    while (!publish.isClosed) { checkCancel(); Thread.sleep(50) }
+                    require(publish.exitStatus == 0) { "Safe publish failed; verified partial retained: $tempPath" }
+                } finally { publish.disconnect() }
+                val published = sftp.lstat(finalPath)
+                require(!published.isLink && !published.isDir && published.size == size) { "Publish verification failed" }
+                sftp.rm(tempPath)
+            }
+            append("PASS FULL RAW: $name\nBytes: $size\nUSB: $local\nNAS: $remote")
+        }
+    }
+
     private fun verify() {
         if (running) return
         val h = host.text.toString().trim()
@@ -110,8 +213,11 @@ class NetworkVerifyActivity : Activity() {
         val trusted = key.text.toString().trim()
         val dir = directory.text.toString().trim().trimEnd('/')
         val input = sources.toList()
+        val mode = rawMode
+        rawMode = 0
+        val filename = rawName.text.toString().trim()
         if (h.isEmpty() || p == null || p !in 1..65535 || u.isEmpty() || trusted.isEmpty() ||
-            !dir.startsWith("/") || dir.any { it.code < 32 } || input.isEmpty()) {
+            !dir.startsWith("/") || dir.any { it.code < 32 } || (mode == 0 && input.isEmpty())) {
             report.text = "กรุณากรอกข้อมูล SSH, trusted host key, โฟลเดอร์ และเลือกไฟล์"
             return
         }
@@ -139,6 +245,11 @@ class NetworkVerifyActivity : Activity() {
                 ssh.connect(15000)
                 val sftp = ssh.openChannel("sftp") as ChannelSftp
                 sftp.connect(15000)
+                if (mode != 0) {
+                    rawOperation(mode, filename, dir, ssh, sftp)
+                    sftp.disconnect()
+                    return@Thread
+                }
                 val remote = sftp.ls(dir).filter { !it.attrs.isDir && it.filename.endsWith(".img", true) }.associateBy { it.filename }
                 var failures = 0
                 val extra = remote.keys - names.keys
