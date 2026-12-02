@@ -126,7 +126,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.66\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.67\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -593,20 +593,59 @@ class SmbNasActivity : Activity() {
             val identity=readIdentity(d)
             runOnUiThread {
                 if(isDestroyed) return@runOnUiThread
+                val panel=LinearLayout(this).apply {
+                    orientation=LinearLayout.VERTICAL
+                    val pad=(16*resources.displayMetrics.density).toInt()
+                    setPadding(pad,0,pad,pad)
+                }
                 val input=EditText(this).apply {
-                    setSingleLine(true)
+                    inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    maxLines=3
                     setText(identity.stem+"_"+java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date())+".img")
                 }
-                AlertDialog.Builder(this).setTitle("Compact IMG • Read Only USB")
-                    .setMessage(identity.summary+"\n\nTXT includes sensitive full config (Serial/MAC/token). Store in private NAS folder.\nUSB: "+plan.capacity+" bytes\nIMG: "+plan.bytes+" bytes\nตัดเฉพาะพื้นที่หลัง P3 ไม่ย่อพาร์ทิชัน ข้อมูลนอกพาร์ทิชันส่วนท้ายจะไม่ถูกเก็บ\nNAS: "+dir+"\nตรวจ SHA-256 ก่อนเผยแพร่ ไม่เขียนทับ")
-                    .setView(input).setNegativeButton("ยกเลิก",null)
-                    .setPositiveButton("สร้างและตรวจสอบ") { _,_ ->
+                panel.addView(TextView(this).apply { text="ชื่อ IMG (แก้ไขได้)" })
+                panel.addView(input)
+                val txt=TextView(this).apply { textSize=13f }
+                panel.addView(txt)
+                fun updateTxt() {
+                    val n=input.text.toString().trim()
+                    txt.text="TXT: "+if(n.endsWith(".img",true)) n.dropLast(4)+".txt" else "กรุณาระบุชื่อ .img"
+                }
+                input.addTextChangedListener(object:android.text.TextWatcher {
+                    override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
+                    override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) { updateTxt() }
+                    override fun afterTextChanged(s:android.text.Editable?) {}
+                })
+                updateTxt()
+                panel.addView(TextView(this).apply {
+                    text="USB READ ONLY • IMG "+plan.bytes+" bytes\nตัดข้อมูลหลัง P3 • TXT มีข้อมูลลับ เก็บในโฟลเดอร์ส่วนตัว"
+                    textSize=13f
+                })
+                panel.addView(Button(this).apply {
+                    text="ดูรายละเอียด Config / NAS"
+                    setOnClickListener {
+                        AlertDialog.Builder(this@SmbNasActivity).setTitle("รายละเอียด • READ ONLY")
+                            .setMessage(identity.summary+"\n\nUSB: "+plan.capacity+" bytes\nIMG: "+plan.bytes+" bytes\nNAS: "+dir+"\nไม่ย่อพาร์ทิชัน • ตรวจ SHA-256 ทั้ง IMG และ TXT • ไม่เขียนทับ")
+                            .setPositiveButton("ปิด",null).show()
+                    }
+                })
+                val scroll=ScrollView(this).apply { addView(panel) }
+                val dialog=AlertDialog.Builder(this).setTitle("สร้าง Compact IMG + TXT")
+                    .setView(scroll).setNegativeButton("ยกเลิก",null)
+                    .setPositiveButton("สร้างและตรวจสอบ",null).create()
+                dialog.setOnShowListener {
+                    dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                         val name=input.text.toString().trim()
                         if(!name.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]img",RegexOption.IGNORE_CASE))) {
-                            show("ชื่อไฟล์ไม่ถูกต้อง"); return@setPositiveButton
+                            input.error="ชื่อไฟล์ไม่ถูกต้อง"
+                        } else {
+                            dialog.dismiss()
+                            task { compactBackup(ctx,d,dir,name,plan,identity) }
                         }
-                        task { compactBackup(ctx,d,dir,name,plan,identity) }
-                    }.show()
+                    }
+                }
+                dialog.show()
             }
         }
     }
@@ -658,7 +697,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.66\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.67\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
