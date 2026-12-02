@@ -126,7 +126,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.65\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.66\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -537,6 +537,51 @@ class SmbNasActivity : Activity() {
             PrefixPlan(cap,end*512,m)
         }
     }
+    private data class ArcIdentity(val config:String,val stem:String,val summary:String)
+    private fun readIdentity(d:android.hardware.usb.UsbDevice):ArcIdentity {
+        require(!UsbOperationService.snapshot.running && !UsbBackupService.snapshot.running) { "USB busy" }
+        require(usb.deviceList.values.any { it.deviceId==d.deviceId && it.deviceName==d.deviceName }) { "USB detached" }
+        return BootDiskReader.open(usb,d).use { reader ->
+            reader.scan()
+            val entry=reader.list(1,null).singleOrNull { !it.directory && it.name.equals("user-config.yml",true) }
+                ?: error("P1/user-config.yml not uniquely found")
+            require(entry.size in 1L..131072L) { "Config size unsupported" }
+            val config=reader.readText(1,entry,131072)
+            require(config.isNotBlank()) { "Empty config" }
+            val values=mutableMapOf<String,String>()
+            var section=""
+            for(line in config.lineSequence()) {
+                val m=Regex("^( *)([A-Za-z0-9_-]+):[ \\t]*(.*)$").matchEntire(line) ?: continue
+                val indent=m.groupValues[1].length
+                val key=m.groupValues[2]
+                val value=m.groupValues[3].trim().trim('"','\'')
+                if(indent==0) section=key
+                val path=if(indent==0) key else if(indent==2) "$section.$key" else continue
+                if(path in setOf("arc.version","arc.builddone","arc.confdone","model","dsmfullver","buildnum","smallnum","zimage-hash","ramdisk-hash","addons.blockupdate")) {
+                    require(!values.containsKey(path)) { "Duplicate identity field" }
+                    values[path]=value
+                }
+            }
+            fun version(key:String)=values[key]?.takeIf { it.matches(Regex("[0-9]+([.][0-9]+){1,3}")) } ?: "UNKNOWN"
+            fun number(key:String)=values[key]?.takeIf { it.matches(Regex("[0-9]{1,12}")) } ?: "UNKNOWN"
+            val arc=version("arc.version")
+            val dsm=version("dsmfullver")
+            val model=values["model"]?.takeIf { it.matches(Regex("[A-Za-z0-9+_-]{1,32}")) } ?: "UNKNOWN"
+            val build=number("buildnum")
+            val small=number("smallnum")
+            val state=when {
+                values["arc.confdone"]=="false" -> "NOT_CONFIGURED"
+                values["arc.builddone"]=="false" -> "NOT_BUILT"
+                values["arc.builddone"]=="true" && values["arc.confdone"]=="true" -> "BUILT"
+                else -> "BUILD_UNKNOWN"
+            }
+            fun hashPresent(key:String)=values[key]?.matches(Regex("[a-fA-F0-9]{64}"))==true
+            val stem="ARC"+arc.replace(".","")+"_"+model.replace("+","plus")+"_DSM"+dsm.replace(".","")+"_"+build+"_S"+small+"_"+state
+            val summary="Source: P1/user-config.yml\nArc: $arc\nModel: $model\nDSM: $dsm\nBuild: $build\nSmallnum: $small (config only)\nState: $state (config flags only)\nKernel hash present: "+hashPresent("zimage-hash")+"\nRamdisk hash present: "+hashPresent("ramdisk-hash")+"\nblockupdate listed: "+values.containsKey("addons.blockupdate")+"\nBoot files not verified; not a boot test."
+            ArcIdentity(config,stem,summary)
+        }
+    }
+
     private fun compactBackupDialog() {
         if(busy) return
         val ctx=context ?: return show("เชื่อมต่อ NAS ก่อน")
@@ -545,29 +590,34 @@ class SmbNasActivity : Activity() {
         if(dir==rootUrl || dir.isEmpty()) return show("เลือกโฟลเดอร์แชร์ก่อน")
         task {
             val plan=prefixPlan(d)
+            val identity=readIdentity(d)
             runOnUiThread {
                 if(isDestroyed) return@runOnUiThread
                 val input=EditText(this).apply {
                     setSingleLine(true)
-                    setText("arc_prefix_"+java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date())+".img")
+                    setText(identity.stem+"_"+java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date())+".img")
                 }
                 AlertDialog.Builder(this).setTitle("Compact IMG • Read Only USB")
-                    .setMessage("USB: "+plan.capacity+" bytes\nIMG: "+plan.bytes+" bytes\nตัดเฉพาะพื้นที่หลัง P3 ไม่ย่อพาร์ทิชัน ข้อมูลนอกพาร์ทิชันส่วนท้ายจะไม่ถูกเก็บ\nNAS: "+dir+"\nตรวจ SHA-256 ก่อนเผยแพร่ ไม่เขียนทับ")
+                    .setMessage(identity.summary+"\n\nTXT includes sensitive full config (Serial/MAC/token). Store in private NAS folder.\nUSB: "+plan.capacity+" bytes\nIMG: "+plan.bytes+" bytes\nตัดเฉพาะพื้นที่หลัง P3 ไม่ย่อพาร์ทิชัน ข้อมูลนอกพาร์ทิชันส่วนท้ายจะไม่ถูกเก็บ\nNAS: "+dir+"\nตรวจ SHA-256 ก่อนเผยแพร่ ไม่เขียนทับ")
                     .setView(input).setNegativeButton("ยกเลิก",null)
                     .setPositiveButton("สร้างและตรวจสอบ") { _,_ ->
                         val name=input.text.toString().trim()
                         if(!name.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]img",RegexOption.IGNORE_CASE))) {
                             show("ชื่อไฟล์ไม่ถูกต้อง"); return@setPositiveButton
                         }
-                        task { compactBackup(ctx,d,dir,name,plan) }
+                        task { compactBackup(ctx,d,dir,name,plan,identity) }
                     }.show()
             }
         }
     }
-    private fun compactBackup(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,name:String,plan:PrefixPlan) {
+    private fun compactBackup(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,name:String,plan:PrefixPlan,identity:ArcIdentity) {
         val current=prefixPlan(d)
+        require(readIdentity(d).config==identity.config) { "Config changed" }
         require(current.capacity==plan.capacity && current.bytes==plan.bytes && current.mbr.contentEquals(plan.mbr)) { "USB layout changed" }
         val base=dir.trimEnd('/')+"/"
+        val txtName=name.dropLast(4)+".txt"
+        SmbFile(base+txtName,ctx).use { sidecar ->
+        require(!sidecar.exists()) { "TXT exists; no overwrite" }
         SmbFile(base+name,ctx).use { final ->
             require(!final.exists()) { "Destination exists; no overwrite" }
             SmbFile(base+"usb-"+java.util.UUID.randomUUID()+".partial",ctx).use { temp ->
@@ -607,13 +657,26 @@ class SmbNasActivity : Activity() {
                     check()
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
-                    temp.renameTo(final,false)
-                    require(final.exists() && final.length()==plan.bytes) { "Publish not confirmed" }
-                    saveReport("PASS DIRECT COMPACT PREFIX BACKUP\nUSB READ ONLY\nNAS: "+final.path+"\nUSB capacity: "+plan.capacity+"\nIMG bytes: "+plan.bytes+"\nSource SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nNo partition resize. Not a boot test.")
+                    require(readIdentity(d).config==identity.config) { "Config changed during backup" }
+                    val details="USB Image Writer v0.2.66\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val bytes=details.toByteArray(Charsets.UTF_8)
+                    SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
+                        reportTemp.createNewFile()
+                        reportTemp.outputStream.use { it.write(bytes) }
+                        val reportHash=reportTemp.inputStream.use { hashStream(it,bytes.size.toLong(),"Verify TXT") }
+                        require(reportHash.first==bytes.size.toLong() && reportHash.second==hex(MessageDigest.getInstance("SHA-256").apply { update(bytes) })) { "TXT verify failed" }
+                        check(); require(!sidecar.exists() && !final.exists()) { "Destination exists" }
+                        temp.renameTo(final,false)
+                        require(final.exists() && final.length()==plan.bytes) { "Publish not confirmed" }
+                        reportTemp.renameTo(sidecar,false)
+                        require(sidecar.exists() && sidecar.length()==bytes.size.toLong()) { "TXT publish not confirmed" }
+                    }
+                    saveReport("PASS DIRECT COMPACT PREFIX BACKUP + TXT\nTXT: "+sidecar.path+"\n"+identity.summary+"\n\nUSB READ ONLY\nNAS: "+final.path+"\nUSB capacity: "+plan.capacity+"\nIMG bytes: "+plan.bytes+"\nSource SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nNo partition resize. Not a boot test.")
                 } catch(e:Exception) {
                     throw java.io.IOException("Backup incomplete; check partial or final path before retry: "+temp.path+" / "+final.path,e)
                 }
             }
+        }
         }
     }
 
