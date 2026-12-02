@@ -88,6 +88,7 @@ class SmbNasActivity : Activity() {
             else verify()
         }
         button("ตรวจ Compact IMG ทั้งไฟล์ / USB prefix") { verifyPrefix() }
+        button("สร้าง Compact IMG ใหม่บน NAS (ตัดพื้นที่ท้าย)") { compactBackupDialog() }
         button("สร้าง Full Raw IMG ใหม่บน NAS") { backupDialog() }
         button("ยกเลิกงาน") { stop.set(true) }
         progress = label("")
@@ -125,7 +126,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.64\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.65\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -509,6 +510,111 @@ class SmbNasActivity : Activity() {
         log.append(if(differences>0) "DIFFERENCES FOUND" else if(incomplete>0) "PARTIAL MATCH / INCOMPLETE" else "MATCH IN CHECKED SCOPE ONLY")
         log.append("\nNot a whole-image SHA match or boot test. P1 config file not separately parsed.")
         return log.toString()
+    }
+
+    private data class PrefixPlan(val capacity: Long,val bytes: Long,val mbr: ByteArray)
+    private fun prefixPlan(d: android.hardware.usb.UsbDevice): PrefixPlan {
+        require(!UsbOperationService.snapshot.running && !UsbBackupService.snapshot.running) { "USB busy" }
+        require(usb.deviceList.values.any { it.deviceId==d.deviceId && it.deviceName==d.deviceName }) { "USB detached" }
+        return UsbRawDevice.open(usb,d).use { raw ->
+            raw.init()
+            val cap=raw.capacityBytes
+            require(raw.blockSize==512 && cap%512==0L) { "Only 512-byte MBR disks supported" }
+            val m=ByteArray(512)
+            raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
+            fun u32(p:Int):Long=(0..3).fold(0L){ a,i -> a or ((m[p+i].toLong() and 255L) shl (8*i)) }
+            require((m[510].toInt() and 255)==85 && (m[511].toInt() and 255)==170) { "Invalid MBR" }
+            require(m.sliceArray(494..509).all { it==0.toByte() }) { "P4 present; use Full Raw" }
+            var end=1L
+            for(i in 0..2) {
+                val p=446+i*16
+                require((m[p+4].toInt() and 255)==131) { "Unsupported partition type; use Full Raw" }
+                val start=u32(p+8); val count=u32(p+12)
+                require(start>=end && count>0 && start<=cap/512-count) { "Invalid partition geometry" }
+                end=start+count
+            }
+            require(end*512<cap) { "No trailing space to trim; use Full Raw" }
+            PrefixPlan(cap,end*512,m)
+        }
+    }
+    private fun compactBackupDialog() {
+        if(busy) return
+        val ctx=context ?: return show("เชื่อมต่อ NAS ก่อน")
+        val d=usbSelected ?: return show("เลือก Flash Drive ก่อน")
+        val dir=folder
+        if(dir==rootUrl || dir.isEmpty()) return show("เลือกโฟลเดอร์แชร์ก่อน")
+        task {
+            val plan=prefixPlan(d)
+            runOnUiThread {
+                if(isDestroyed) return@runOnUiThread
+                val input=EditText(this).apply {
+                    setSingleLine(true)
+                    setText("arc_prefix_"+java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date())+".img")
+                }
+                AlertDialog.Builder(this).setTitle("Compact IMG • Read Only USB")
+                    .setMessage("USB: "+plan.capacity+" bytes\nIMG: "+plan.bytes+" bytes\nตัดเฉพาะพื้นที่หลัง P3 ไม่ย่อพาร์ทิชัน ข้อมูลนอกพาร์ทิชันส่วนท้ายจะไม่ถูกเก็บ\nNAS: "+dir+"\nตรวจ SHA-256 ก่อนเผยแพร่ ไม่เขียนทับ")
+                    .setView(input).setNegativeButton("ยกเลิก",null)
+                    .setPositiveButton("สร้างและตรวจสอบ") { _,_ ->
+                        val name=input.text.toString().trim()
+                        if(!name.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]img",RegexOption.IGNORE_CASE))) {
+                            show("ชื่อไฟล์ไม่ถูกต้อง"); return@setPositiveButton
+                        }
+                        task { compactBackup(ctx,d,dir,name,plan) }
+                    }.show()
+            }
+        }
+    }
+    private fun compactBackup(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,name:String,plan:PrefixPlan) {
+        val current=prefixPlan(d)
+        require(current.capacity==plan.capacity && current.bytes==plan.bytes && current.mbr.contentEquals(plan.mbr)) { "USB layout changed" }
+        val base=dir.trimEnd('/')+"/"
+        SmbFile(base+name,ctx).use { final ->
+            require(!final.exists()) { "Destination exists; no overwrite" }
+            SmbFile(base+"usb-"+java.util.UUID.randomUUID()+".partial",ctx).use { temp ->
+                temp.createNewFile()
+                try {
+                    val md=MessageDigest.getInstance("SHA-256")
+                    val started=android.os.SystemClock.elapsedRealtime()
+                    UsbRawDevice.open(usb,d).use { raw ->
+                        raw.init()
+                        require(raw.blockSize==512 && raw.capacityBytes==plan.capacity) { "USB geometry changed" }
+                        val m=ByteArray(512)
+                        raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
+                        require(m.contentEquals(plan.mbr)) { "USB MBR changed" }
+                        temp.outputStream.use { out ->
+                            val buffer=ByteArray(65536)
+                            var pos=0L; var last=0L
+                            while(pos<plan.bytes) {
+                                check()
+                                val n=minOf(buffer.size.toLong(),plan.bytes-pos).toInt()
+                                val b=if(n==buffer.size) buffer else ByteArray(n)
+                                raw.blockDevice.read(pos/512,java.nio.ByteBuffer.wrap(b))
+                                if(pos==0L) require(b.copyOfRange(0,512).contentEquals(plan.mbr)) { "USB MBR changed" }
+                                md.update(b); out.write(b); pos+=n
+                                if(pos-last>=8388608 || pos==plan.bytes) {
+                                    val sec=(android.os.SystemClock.elapsedRealtime()-started).coerceAtLeast(1)/1000.0
+                                    val rate=pos/sec
+                                    val msg="Backup: "+pos+" / "+plan.bytes+" ("+(pos*100/plan.bytes)+"%) • "+ "%.1f".format(rate/1048576)+" MiB/s • ETA "+((plan.bytes-pos)/rate).toLong()+"s"
+                                    runOnUiThread { if(!isDestroyed) progress.text=msg }
+                                    last=pos
+                                }
+                            }
+                            out.flush()
+                        }
+                    }
+                    val sourceHash=hex(md)
+                    val verified=temp.inputStream.use { hashStream(it,plan.bytes,"Verify NAS") }
+                    check()
+                    require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
+                    require(!final.exists()) { "Destination exists; no overwrite" }
+                    temp.renameTo(final,false)
+                    require(final.exists() && final.length()==plan.bytes) { "Publish not confirmed" }
+                    saveReport("PASS DIRECT COMPACT PREFIX BACKUP\nUSB READ ONLY\nNAS: "+final.path+"\nUSB capacity: "+plan.capacity+"\nIMG bytes: "+plan.bytes+"\nSource SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\nNo partition resize. Not a boot test.")
+                } catch(e:Exception) {
+                    throw java.io.IOException("Backup incomplete; check partial or final path before retry: "+temp.path+" / "+final.path,e)
+                }
+            }
+        }
     }
 
     private fun backupDialog() {
