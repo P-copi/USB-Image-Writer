@@ -293,7 +293,8 @@ class SmbNasActivity : Activity() {
             var img = jcifs.smb.SmbRandomAccessFile(f,"r")
             var retries = 0
             var cacheStart = -1L
-            val cache = ByteArray(65536)
+            val chunkBytes = 65536
+            val cache = ByteArray(chunkBytes)
             var cacheLength = 0
             val started = android.os.SystemClock.elapsedRealtime()
             var lastProgress = 0L
@@ -309,7 +310,7 @@ class SmbNasActivity : Activity() {
                     check(); require(lba >= 0 && lba <= capacity/512 - bytes.size/512)
                     raw.blockDevice.read(lba,java.nio.ByteBuffer.wrap(bytes))
                 }
-                fun readNas(lba: Long, bytes: ByteArray) {
+                fun readNasChunk(lba: Long, bytes: ByteArray) {
                     check(); require(lba >= 0 && lba <= size/512 - bytes.size/512)
                     val offset = lba*512
                     if(cacheStart>=0 && offset>=cacheStart && offset-cacheStart<=cacheLength-bytes.size) {
@@ -317,8 +318,8 @@ class SmbNasActivity : Activity() {
                         return
                     }
                     val start = offset
-                    val length = minOf(size-start,65536L).toInt()
-                    require(bytes.size<=length)
+                    val length = minOf(size-start,chunkBytes.toLong()).toInt()
+                    require(bytes.size<=length) { "SMB chunk exceeds buffer: requested=${bytes.size}, available=$length, offset=$offset" }
                     cacheStart = -1L
                     cacheLength = 0
                     var failure: Exception? = null
@@ -341,6 +342,20 @@ class SmbNasActivity : Activity() {
                     }
                     throw java.io.IOException("SMB read failed at byte $offset after retries",failure)
                 }
+                fun readNas(lba: Long, bytes: ByteArray) {
+                    require(bytes.size % 512 == 0 && lba >= 0 && lba <= size/512-bytes.size/512) { "NAS read outside image: LBA=$lba bytes=${bytes.size}" }
+                    if(bytes.size<=chunkBytes) { readNasChunk(lba,bytes); return }
+                    var copied=0
+                    val scratch=ByteArray(chunkBytes)
+                    while(copied<bytes.size) {
+                        check()
+                        val n=minOf(chunkBytes,bytes.size-copied)
+                        val part=if(n==chunkBytes) scratch else ByteArray(n)
+                        readNasChunk(lba+copied/512,part)
+                        part.copyInto(bytes,copied,0,n)
+                        copied+=n
+                    }
+                }
                 fun u32(b: ByteArray,p: Int): Long = (0..3).fold(0L) { a,i -> a or ((b[p+i].toLong() and 255L) shl (8*i)) }
                 fun parts(b: ByteArray, total: Long): List<Pair<Long,Long>> {
                     require((b[510].toInt() and 255)==85 && (b[511].toInt() and 255)==170) { "Invalid MBR" }
@@ -361,6 +376,7 @@ class SmbNasActivity : Activity() {
                 require(pa.take(2)==pb.take(2) && pa[2].first==pb[2].first && pb[2].second<=pa[2].second) { "Not recognized compact layout" }
                 result("MBR boot code",a.copyOfRange(0,446).contentEquals(b.copyOfRange(0,446)))
                 log.append("P1/P2 geometry matches; P3 sectors: ").append(pa[2].second).append(" -> ").append(pb[2].second).append('\n')
+                val pUsb=ByteArray(chunkBytes); val pNas=ByteArray(chunkBytes)
                 for(i in 0..1) {
                     val (start,count)=pa[i]
                     val mdA=MessageDigest.getInstance("SHA-256"); val mdB=MessageDigest.getInstance("SHA-256")
@@ -368,8 +384,8 @@ class SmbNasActivity : Activity() {
                     for((offset,length) in ranges) {
                         var pos=0L
                         while(pos<length) {
-                            val n=minOf(512L,length-pos).toInt()*512
-                            val x=ByteArray(n); val y=ByteArray(n)
+                            val n=minOf(chunkBytes/512L,length-pos).toInt()*512
+                            val x=if(n==chunkBytes) pUsb else ByteArray(n); val y=if(n==chunkBytes) pNas else ByteArray(n)
                             readUsb(start+offset+pos,x); readNas(start+offset+pos,y)
                             mdA.update(x); mdB.update(y); pos+=n/512
                             progressRange("P"+(i+1),pos*512,length*512)
@@ -392,7 +408,7 @@ class SmbNasActivity : Activity() {
                     val usbChunk=ByteArray(65536); val nasChunk=ByteArray(65536)
                     while(pos<count) {
                         check()
-                        val n=minOf(128L,count-pos).toInt()*512
+                        val n=minOf(chunkBytes/512L,count-pos).toInt()*512
                         val aa=if(n==65536) usbChunk else ByteArray(n); val bb=if(n==65536) nasChunk else ByteArray(n)
                         readUsb(start+pos,aa); readNas(start+pos,bb)
                         ha.update(aa); hb.update(bb); pos+=n/512
