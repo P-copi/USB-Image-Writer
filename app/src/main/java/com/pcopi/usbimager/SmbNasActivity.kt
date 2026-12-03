@@ -90,7 +90,8 @@ class SmbNasActivity : Activity() {
         button("ตรวจ Compact IMG ทั้งไฟล์ / USB prefix") { verifyPrefix() }
         button("สร้าง Compact IMG ใหม่บน NAS (ตัดพื้นที่ท้าย)") { compactBackupDialog() }
         button("สร้าง Full Raw IMG ใหม่บน NAS") { backupDialog() }
-        button("ยกเลิกงาน") { stop.set(true) }
+        button("ทดสอบความเร็ว USB / NAS (1–10 นาที)") { benchmarkDialog() }
+        button("ยกเลิกงาน / หยุด Benchmark") { stop.set(true) }
         progress = label("")
         report = label("").apply { setTextIsSelectable(true) }
         button("ประวัติรายงาน (50 ล่าสุด)") {
@@ -126,7 +127,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.68\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.69\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -728,7 +729,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.68\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.69\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
@@ -748,6 +749,117 @@ class SmbNasActivity : Activity() {
             }
         }
         }
+    }
+
+
+    private fun benchmarkDialog() {
+        if(busy) return
+        val ctx=context ?: return show("เชื่อมต่อ NAS ก่อน")
+        val d=usbSelected ?: return show("เลือก Flash Drive ก่อน")
+        val dir=folder
+        if(dir.isEmpty() || dir==rootUrl) return show("เลือกโฟลเดอร์แชร์ก่อน")
+        AlertDialog.Builder(this).setTitle("Performance Benchmark • USB READ ONLY")
+            .setItems(arrayOf("1 นาที","3 นาที","5 นาที (แนะนำ)","10 นาที")) { _,i ->
+                task { benchmark(ctx,d,dir,intArrayOf(1,3,5,10)[i]) }
+            }.setNegativeButton("ยกเลิก",null).show()
+    }
+
+    private fun benchmark(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,minutes:Int) {
+        val plan=prefixPlan(d)
+        val start=android.os.SystemClock.elapsedRealtime()
+        val deadline=start+minutes*60000L
+        val reportLines=mutableListOf("PERFORMANCE BENCHMARK • SAMPLE ONLY / NOT A BACKUP","USB READ ONLY","Target minutes: "+minutes,"Full IMG bytes: "+plan.bytes)
+        fun active()=!stop.get() && android.os.SystemClock.elapsedRealtime()<deadline
+        fun rate(n:Long,ns:Long)=if(ns>0) n*1e9/ns/1048576 else 0.0
+        fun fmt(v:Double)=String.format(java.util.Locale.US,"%.2f",v)
+        var best=0.0; var bestLabel="NONE"; var completed=0
+        val profiles=listOf(65536 to 65536,131072 to 131072,262144 to 1048576,524288 to 1048576,1048576 to 1048576,1048576 to 2097152)
+        try {
+            UsbRawDevice.open(usb,d).use { raw ->
+                raw.init()
+                require(raw.blockSize==512 && raw.capacityBytes==plan.capacity)
+                for((index,profile) in profiles.withIndex()) {
+                    if(!active()) break
+                    val (chunk,writeBuffer)=profile
+                    val label="USB "+chunk/1024+" KiB / SMB "+writeBuffer/1024+" KiB"
+                    val sampleLimit=minOf(plan.bytes,64L*1024*1024)
+                    val slotEnd=minOf(deadline,android.os.SystemClock.elapsedRealtime()+((deadline-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)/(profiles.size-index)))
+                    val path=dir.trimEnd('/')+"/benchmark-"+java.util.UUID.randomUUID()+".partial"
+                    var owned=false
+                    var nBytes=0L; var readNs=0L; var shaNs=0L; var writeNs=0L; var copyNs=0L
+                    var checked=0L; var verifyReadNs=0L; var verifyShaNs=0L; var verifyNs=0L
+                    var result="INCOMPLETE"
+                    val buffer=ByteArray(chunk)
+                    val md=MessageDigest.getInstance("SHA-256")
+                    try {
+                        SmbFile(path,ctx).use { temp ->
+                            temp.createNewFile(); owned=true
+                            val copyStart=System.nanoTime()
+                            java.io.BufferedOutputStream(temp.outputStream,writeBuffer).use { out ->
+                                while(nBytes<sampleLimit && active() && android.os.SystemClock.elapsedRealtime()<slotEnd-((slotEnd-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)/3)) {
+                                    val n=minOf(chunk.toLong(),sampleLimit-nBytes).toInt()
+                                    var t=System.nanoTime()
+                                    raw.blockDevice.read(nBytes/512,java.nio.ByteBuffer.wrap(buffer,0,n))
+                                    readNs+=System.nanoTime()-t
+                                    t=System.nanoTime(); md.update(buffer,0,n); shaNs+=System.nanoTime()-t
+                                    t=System.nanoTime(); out.write(buffer,0,n); writeNs+=System.nanoTime()-t
+                                    nBytes+=n
+                                    if(nBytes>=8L*1024*1024 && android.os.SystemClock.elapsedRealtime()>=start+(slotEnd-start)*2/3) break
+                                }
+                                val t=System.nanoTime(); out.flush(); writeNs+=System.nanoTime()-t
+                            }
+                            copyNs=System.nanoTime()-copyStart
+                            val sourceHash=hex(md)
+                            val verifyStart=System.nanoTime()
+                            val verifyMd=MessageDigest.getInstance("SHA-256")
+                            val rb=ByteArray(1024*1024)
+                            if(nBytes>0 && active()) temp.inputStream.use { input ->
+                                while(active() && android.os.SystemClock.elapsedRealtime()<slotEnd && checked<nBytes) {
+                                    var t=System.nanoTime()
+                                    val n=input.read(rb,0,minOf(rb.size.toLong(),nBytes-checked).toInt())
+                                    verifyReadNs+=System.nanoTime()-t
+                                    if(n<0) break
+                                    require(n>0)
+                                    t=System.nanoTime(); verifyMd.update(rb,0,n); verifyShaNs+=System.nanoTime()-t
+                                    checked+=n
+                                }
+                            }
+                            verifyNs=System.nanoTime()-verifyStart
+                            if(nBytes>0 && checked==nBytes) {
+                                result=if(hex(verifyMd)==sourceHash && temp.length()==nBytes) "MATCH" else "MISMATCH"
+                            }
+                        }
+                    } catch(e:Exception) {
+                        result="ERROR: "+e.javaClass.simpleName+" "+(e.message ?: "").take(200)
+                    } finally {
+                        if(owned) {
+                            val cleanup=runCatching { SmbFile(path,ctx).use { it.delete() } }
+                            if(cleanup.isFailure) reportLines.add("Cleanup failed: "+path)
+                        }
+                        val copyRate=rate(nBytes,copyNs); val verifyRate=rate(checked,verifyNs)
+                        reportLines.add(label+" | "+result+" | bytes="+nBytes+" verified="+checked+
+                            " | USB="+fmt(rate(nBytes,readNs))+" SHA="+fmt(rate(nBytes,shaNs))+
+                            " SMB buffered write="+fmt(rate(nBytes,writeNs))+" NAS read="+fmt(rate(checked,verifyReadNs))+
+                            " verify SHA="+fmt(rate(checked,verifyShaNs))+" copy="+fmt(copyRate)+" verify="+fmt(verifyRate)+" MiB/s")
+                        if(result=="MATCH" && nBytes>=8L*1024*1024 && copyRate>0 && verifyRate>0) {
+                            completed++
+                            val combined=1/(1/copyRate+1/verifyRate)
+                            if(combined>best) { best=combined; bestLabel=label }
+                        }
+                        val msg="Benchmark "+(index+1)+"/"+profiles.size+" • "+result
+                        runOnUiThread { if(!isDestroyed) progress.text=msg }
+                    }
+                }
+            }
+        } catch(e:Exception) { reportLines.add("Stopped by error: "+e.javaClass.simpleName+" "+e.message) }
+        reportLines.add("Elapsed seconds: "+(android.os.SystemClock.elapsedRealtime()-start)/1000)
+        reportLines.add("End: "+if(stop.get()) "USER STOP" else if(android.os.SystemClock.elapsedRealtime()>=deadline) "TIME LIMIT" else "PROFILES FINISHED")
+        reportLines.add("Eligible verified samples: "+completed)
+        reportLines.add("Fastest observed profile: "+bestLabel)
+        if(best>0) reportLines.add("Estimated full copy + verify minutes: "+fmt(plan.bytes/1048576.0/best/60))
+        else reportLines.add("Insufficient verified data for estimate")
+        reportLines.add("Short samples; NAS cache and network variation may affect estimates. No automatic buffer changes. No boot test. Time limit cooperative; I/O and cleanup can exceed it.")
+        saveReport(reportLines.joinToString("\n"))
     }
 
     private fun backupDialog() {
