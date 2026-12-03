@@ -1,0 +1,3 @@
+# Verified ordered upload checkpoint
+Source commit: ecfe8188810d81cf49d155728e72036d871ca96e
+2026-12-03 20:43:52 +0700, Galaxy S22 Ultra to external USB3 SMB, 3879731200 bytes, 8W/4R, 256 KiB, ordered 2 MiB, 1850 barriers, zero recoveries, one slow segment. Write 25.12 MiB/s, verify 17.45 MiB/s, combined 10.30 MiB/s, elapsed 359506 ms. Source and NAS SHA-256: 20044019736e90f0cbe17f94e7831679039b2f30d10328ac8c13e77ce2cc9a9f. User report PASS. One full-file test, not universal performance guarantee. No source deletion or NAS configuration change. Preserve fixed 2 MiB mode.
