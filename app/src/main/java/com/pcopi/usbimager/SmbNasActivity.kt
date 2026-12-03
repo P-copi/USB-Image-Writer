@@ -96,6 +96,7 @@ class SmbNasActivity : Activity() {
         button("Adaptive SMB / Real USB (5–10 นาที)") { adaptiveDialog() }
         button("Parallel Streaming USB / NAS (5–10 นาที)") { streamingDialog() }
         button("Parallel Read & Write (5–10 นาที)") { optimizationDialog() }
+        button("Parallel Endurance (5–10 นาที)") { enduranceDialog() }
         button("ยกเลิกงาน / หยุด Benchmark") { stop.set(true) }
         progress = label("")
         report = label("").apply { setTextIsSelectable(true) }
@@ -132,7 +133,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.75\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.76\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -734,7 +735,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.75\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.76\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
@@ -1574,6 +1575,206 @@ class SmbNasActivity : Activity() {
         lines.add("Fastest observed verified writers/readers: "+bestWorkers+"/"+bestReaders)
         lines.add("Confirmation: "+if(confirmed) "MATCH" else "NOT COMPLETED; no confirmed recommendation")
         if(best>0 && confirmed) lines.add("Estimated full IMG USB+write+verify minutes: "+fmt(plan.bytes/1048576.0/best/60))
+        lines.add("Elapsed seconds: "+(android.os.SystemClock.elapsedRealtime()-started)/1000)
+        lines.add("Single USB reader; ordered source SHA; bounded reusable 256 KiB buffers; disjoint file offsets; ordered parallel full sample verification; reusable 1 MiB per reader. Read tests reuse the same temporary file; cache and order may bias results. Sample only; no automatic production changes. I/O may exceed time limit.")
+        saveReport(lines.joinToString("\n"))
+    }
+
+    private fun enduranceDialog() {
+        if(busy) return
+        val ctx=context ?: return show("เชื่อมต่อ NAS ก่อน")
+        val dir=folder
+        if(dir.isEmpty() || dir==rootUrl) return show("เลือกโฟลเดอร์แชร์ก่อน")
+        val d=usbSelected ?: return show("เลือก Flash Drive ก่อน")
+        AlertDialog.Builder(this).setTitle("Endurance • USB READ ONLY")
+            .setMessage("ทดสอบ 8/4 และ 6/4; ตัวอย่าง 512 MiB / 1 GiB ต่อรอบ; ไม่เปลี่ยนระบบสำรองจริง")
+            .setPositiveButton("5 นาที") { _,_ -> task { enduranceBenchmark(ctx,d,dir,5) } }
+            .setNeutralButton("10 นาที") { _,_ -> task { enduranceBenchmark(ctx,d,dir,10) } }
+            .setNegativeButton("ยกเลิก",null).show()
+    }
+    private fun enduranceBenchmark(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,minutes:Int) {
+        val plan=prefixPlan(d)
+        val started=android.os.SystemClock.elapsedRealtime()
+        val deadline=started+minutes*60000L
+        val sample=minOf(plan.bytes,(if(minutes==5) 512L else 1024L)*1048576)
+        val chunk=262144
+        val lines=mutableListOf("PARALLEL ENDURANCE BENCHMARK / SAMPLE ONLY / USB READ ONLY","Folder: "+dir,"Sample bytes per profile: "+sample,"SMB signing enforced; configured send/receive 64 KiB")
+        fun guard(){ require(!stop.get() && android.os.SystemClock.elapsedRealtime()<deadline) { "Stopped or time limit" } }
+        fun fmt(v:Double)=String.format(java.util.Locale.US,"%.2f",v)
+        fun stage(s:String){ runOnUiThread { if(!isDestroyed) progress.text=s } }
+        val props=Properties().apply {
+            setProperty("jcifs.smb.client.minVersion","SMB202")
+            setProperty("jcifs.smb.client.maxVersion","SMB311")
+            setProperty("jcifs.smb.client.signingEnforced","true")
+            setProperty("jcifs.smb.client.responseTimeout","60000")
+            setProperty("jcifs.smb.client.soTimeout","90000")
+            setProperty("jcifs.smb.client.connTimeout","15000")
+            setProperty("jcifs.smb.client.snd_buf_size","65536")
+            setProperty("jcifs.smb.client.rcv_buf_size","65536")
+        }
+        var usbFailed=false
+        var usbStage="preflight"
+        var usbLba=0L
+        try {
+            UsbRawDevice.open(usb,d).use { raw ->
+                raw.init()
+                require(raw.blockSize==512 && raw.capacityBytes==plan.capacity) { "USB geometry changed" }
+                val m=ByteArray(512)
+                raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
+                require(m.contentEquals(plan.mbr)) { "USB MBR mismatch" }
+                val b=ByteArray(262144)
+                for(lba in listOf(0L,(sample-262144)/512)) {
+                    usbLba=lba
+                    raw.blockDevice.read(lba,java.nio.ByteBuffer.wrap(b))
+                    if(lba==0L) require(b.copyOfRange(0,512).contentEquals(m)) { "USB bulk MBR mismatch" }
+                }
+            }
+            lines.add("USB preflight: MATCH (geometry, MBR, two sample reads; not hardware health certification)")
+        } catch(e:Exception) {
+            lines.add("USB PREFLIGHT FAILED LBA="+usbLba+" "+e.javaClass.simpleName+" "+e.message)
+            saveReport(lines.joinToString("\n")); return
+        }
+        var best=0.0; var bestWorkers=0; var bestReaders=0
+        val candidates=mutableListOf<Triple<Int,Int,Double>>()
+        var reference:String?=null
+        val profiles=mutableListOf(8,6)
+        var indexProfile=0
+        while(indexProfile<profiles.size) {
+            val workers=profiles[indexProfile++]
+            val confirming=false
+            val readerProfiles=listOf(4)
+            if(usbFailed || stop.get() || android.os.SystemClock.elapsedRealtime()>=deadline) break
+            val base=BaseContext(PropertyConfiguration(props))
+            val test=base.withCredentials(ctx.credentials)
+            val path=dir.trimEnd('/')+"/stream-"+java.util.UUID.randomUUID()+".partial"
+            var owned=false
+            val pool=java.util.concurrent.Executors.newFixedThreadPool(workers)
+            try {
+                stage("Streaming "+workers+" writers")
+                SmbFile(path,test).use { file ->
+                    guard(); file.createNewFile(); owned=true
+                    val t=System.nanoTime()
+                    jcifs.smb.SmbRandomAccessFile(file,"rw").use { it.setLength(sample) }
+                    val md=MessageDigest.getInstance("SHA-256")
+                    val buffers=List(workers){ByteArray(chunk)}
+                    val pending=arrayOfNulls<java.util.concurrent.Future<Boolean>>(workers)
+                    val handles=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
+                    try {
+                        repeat(workers){ handles.add(jcifs.smb.SmbRandomAccessFile(file,"rw")) }
+                        usbStage="USB open/init"; usbLba=0L
+                        UsbRawDevice.open(usb,d).use { raw ->
+                            raw.init()
+                            require(raw.blockSize==512 && raw.capacityBytes==plan.capacity) { "USB geometry changed" }
+                            val m=ByteArray(512)
+                            raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
+                            require(m.contentEquals(plan.mbr)) { "USB MBR changed" }
+                            var pos=0L; var index=0; var tick=0L
+                            while(pos<sample) {
+                                guard()
+                                val slot=index%workers
+                                usbStage="SMB writer wait"
+                                pending[slot]?.get()
+                                val b=buffers[slot]; val n=minOf(chunk.toLong(),sample-pos).toInt()
+                                usbStage="USB bulk read"; usbLba=pos/512
+                                raw.blockDevice.read(pos/512,java.nio.ByteBuffer.wrap(b,0,n))
+                                usbStage="SMB dispatch"
+                                if(pos==0L) require(b.copyOfRange(0,512).contentEquals(m)) { "USB bulk MBR mismatch" }
+                                md.update(b,0,n)
+                                val offset=pos
+                                pending[slot]=pool.submit(java.util.concurrent.Callable {
+                                    guard(); val h=handles[slot]; h.seek(offset); h.write(b,0,n); true
+                                })
+                                pos+=n; index++
+                                val now=android.os.SystemClock.elapsedRealtime()
+                                if(now-tick>=500) { stage("Writers "+workers+" • USB queued "+pos/1048576+" / "+sample/1048576+" MiB • "+fmt(pos/1048576.0/((System.nanoTime()-t)/1e9))+" MiB/s"); tick=now }
+                            }
+                            usbStage="SMB final writer wait"
+                            pending.forEach { it?.get() }
+                            val last=ByteArray(512)
+                            usbStage="USB final MBR"; usbLba=0L
+                            raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(last))
+                            require(last.contentEquals(m)) { "USB MBR changed during read" }
+                        }
+                    } finally {
+                        pool.shutdown()
+                        while(!pool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) { }
+                        var closeError:Exception?=null
+                        handles.forEach { try { it.close() } catch(e:Exception) { closeError=e } }
+                        closeError?.let { throw it }
+                    }
+                    usbStage="NAS verification"
+                    val copySeconds=(System.nanoTime()-t)/1e9
+                    val expected=hex(md)
+                    if(reference==null) reference=expected
+                    require(reference==expected) { "USB sample SHA changed between profiles" }
+                    require(file.length()==sample) { "NAS length mismatch" }
+                    for(readers in readerProfiles) {
+                        if(stop.get() || android.os.SystemClock.elapsedRealtime()>=deadline) break
+                        stage("Verify "+workers+" writers / "+readers+" readers")
+                        val vt=System.nanoTime()
+                        val verify=MessageDigest.getInstance("SHA-256")
+                        val readChunk=1048576
+                        val rb=List(readers){ByteArray(readChunk)}
+                        val rh=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
+                        val rp=java.util.concurrent.Executors.newFixedThreadPool(readers)
+                        var pos=0L
+                        try {
+                            repeat(readers){rh.add(jcifs.smb.SmbRandomAccessFile(file,"r"))}
+                            while(pos<sample) {
+                                guard()
+                                val batch=mutableListOf<Pair<Int,java.util.concurrent.Future<Boolean>>>()
+                                var next=pos
+                                for(slot in 0 until readers) {
+                                    if(next>=sample) break
+                                    val offset=next
+                                    val n=minOf(readChunk.toLong(),sample-next).toInt()
+                                    batch.add(n to rp.submit(java.util.concurrent.Callable {
+                                        guard(); val h=rh[slot]; h.seek(offset); h.readFully(rb[slot],0,n); true
+                                    }))
+                                    next+=n
+                                }
+                                for((slot,entry) in batch.withIndex()) {
+                                    entry.second.get()
+                                    verify.update(rb[slot],0,entry.first)
+                                    pos+=entry.first
+                                    if(pos% (16L*1048576)==0L || pos==sample) stage("Verify "+readers+" readers • "+pos/1048576+" / "+sample/1048576+" MiB • "+fmt(pos/1048576.0/((System.nanoTime()-vt)/1e9))+" MiB/s")
+                                }
+                            }
+                        } finally {
+                            rp.shutdown()
+                            while(!rp.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) { }
+                            var closeError:Exception?=null
+                            rh.forEach { try { it.close() } catch(e:Exception){closeError=e} }
+                            closeError?.let { throw it }
+                        }
+                        val verifySeconds=(System.nanoTime()-vt)/1e9
+                        val actual=hex(verify)
+                        val match=pos==sample && file.length()==sample && expected==actual
+                        val mib=sample/1048576.0
+                        val score=mib/(copySeconds+verifySeconds)
+                        lines.add((if(confirming) "CONFIRM " else "SCREEN ")+"Writers="+workers+" Readers="+readers+" | "+(if(match) "MATCH" else "MISMATCH")+" | bytes="+pos+" | USB+write="+fmt(mib/copySeconds)+" verify="+fmt(mib/verifySeconds)+" combined="+fmt(score)+" MiB/s")
+                        lines.add("Source SHA-256: "+expected+"; NAS SHA-256: "+actual)
+                        if(match && !confirming) candidates.add(Triple(workers,readers,score))
+                        if(confirming) {
+                            if(match) {best=minOf(best,score);lines.add("Confirmed profile: "+workers+"/"+readers)}
+                            else {best=0.0;lines.add("Confirmation failed")}
+                        }
+                    }
+
+                }
+            } catch(e:Exception) { if(usbStage.startsWith("USB") || e.message.orEmpty().contains("MAX_RECOVERY_ATTEMPTS")) usbFailed=true; lines.add("Writers="+workers+" | INCOMPLETE: stage="+usbStage+" last USB LBA="+usbLba+" "+e.javaClass.simpleName+" "+(e.message ?: "").take(200)); if(usbFailed) lines.add("USB failure: stopped remaining profiles; reattach before retry") }
+            finally {
+                pool.shutdown()
+                while(!pool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) { }
+                if(owned && runCatching { SmbFile(path,test).use { it.delete() } }.isFailure) lines.add("Cleanup failed: "+path)
+                runCatching { base.close() }
+            }
+        }
+        val winner=candidates.maxByOrNull { it.third }
+        lines.add("Verified profiles: "+candidates.size+"/2")
+        lines.add("Fastest observed verified writers/readers: "+(winner?.first ?: 0)+"/"+(winner?.second ?: 0))
+        if(winner!=null) lines.add("Estimated full IMG USB+write+verify minutes: "+fmt(plan.bytes/1048576.0/winner.third/60))
+        lines.add("End: "+if(usbFailed) "USB FAILURE" else if(candidates.size==2) "BOTH PROFILES MATCH" else "INCOMPLETE")
         lines.add("Elapsed seconds: "+(android.os.SystemClock.elapsedRealtime()-started)/1000)
         lines.add("Single USB reader; ordered source SHA; bounded reusable 256 KiB buffers; disjoint file offsets; ordered parallel full sample verification; reusable 1 MiB per reader. Read tests reuse the same temporary file; cache and order may bias results. Sample only; no automatic production changes. I/O may exceed time limit.")
         saveReport(lines.joinToString("\n"))
