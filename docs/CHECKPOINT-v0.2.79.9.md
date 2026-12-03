@@ -1,0 +1,2 @@
+# Verified smart window checkpoint
+Source commit c5686738cc781de9f7bf743b8a9462da9155273d. User full test 2026-12-03 22:11:48 +0700. External USB3 SMB, 3879731200 bytes, 8W/8R, ordered 2/4/8 MiB trials 23.11/26.61/28.51 MiB/s, final 8 MiB, 615 barriers, 3 slow segments, zero recoveries. Write 26.07, verify 29.09, combined 13.75 MiB/s, elapsed 269375 ms. SHA-256 both 20044019736e90f0cbe17f94e7831679039b2f30d10328ac8c13e77ce2cc9a9f. PASS. Single run; no causal guarantee. Preserve source commit and fixed 8 MiB/8R option.
