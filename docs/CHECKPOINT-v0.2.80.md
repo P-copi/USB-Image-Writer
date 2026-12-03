@@ -1,0 +1,2 @@
+# Download baseline
+Commit 8566721fed2ba1959fd66ad62e76541fbb760715. User test 2026-12-03 23:36:58 +0700. 3879731200 bytes, 12R, download 42.02 verify 839.93 combined 40.02 MiB/s, elapsed 92623 ms. Both SHA-256 20044019736e90f0cbe17f94e7831679039b2f30d10328ac8c13e77ce2cc9a9f. PASS. Battery 36.5 C unchanged. Local verification may benefit from cache. Upload baseline: 3b851661aae15d290e0cf90af9cdcc9c52842c03, docs/CHECKPOINT-v0.2.79.11.md. Both original branches retained. Multi-file, collision, cancellation not yet device-tested.
