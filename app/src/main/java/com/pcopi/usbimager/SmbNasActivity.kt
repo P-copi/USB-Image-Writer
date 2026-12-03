@@ -130,7 +130,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.72\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.73\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -732,7 +732,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.72\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.73\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
@@ -1145,14 +1145,24 @@ class SmbNasActivity : Activity() {
         val ut=System.nanoTime()
         UsbRawDevice.open(usb,d).use { raw ->
             raw.init(); require(raw.blockSize==512 && raw.capacityBytes==plan.capacity)
+            val first=ByteArray(512)
+            raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(first))
+            require(first.contentEquals(plan.mbr)) { "USB MBR changed between preflight and sample open; stopped before NAS write" }
+            val scratch=ByteArray(262144)
             var pos=0
             while(pos<sample) {
-                guard(); val n=minOf(262144,sample-pos)
-                raw.blockDevice.read(pos/512L,java.nio.ByteBuffer.wrap(payload,pos,n).slice())
+                guard(); val n=minOf(scratch.size,sample-pos)
+                raw.blockDevice.read(pos/512L,java.nio.ByteBuffer.wrap(scratch,0,n))
+                if(pos==0) require(scratch.copyOfRange(0,512).contentEquals(first)) { "USB bulk read MBR differs from single-sector read; stopped before NAS write" }
+                System.arraycopy(scratch,0,payload,pos,n)
                 pos+=n
             }
+            val last=ByteArray(512)
+            raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(last))
+            require(last.contentEquals(first)) { "USB MBR changed during sample read; stopped before NAS write" }
         }
-        require(payload.copyOfRange(0,512).contentEquals(plan.mbr))
+        require(payload.copyOfRange(0,512).contentEquals(plan.mbr)) { "Sample assembly MBR mismatch; stopped before NAS write" }
+        lines.add("USB MBR checks: MATCH (preflight / single sector / bulk / assembled / final)")
         val usbSeconds=(System.nanoTime()-ut)/1e9
         val expected=hex(MessageDigest.getInstance("SHA-256").apply { update(payload) })
         lines.add("USB sample bytes="+sample+"; read seconds="+fmt(usbSeconds)+"; SHA-256="+expected)
