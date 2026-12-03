@@ -139,7 +139,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.79.3\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.79.4\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -309,18 +309,18 @@ class SmbNasActivity : Activity() {
             if(benchmark) require(files.size==1 && total>=8L*1048576) { "Choose one file at least 8 MiB" }
             runOnUiThread {
                 if(isDestroyed) return@runOnUiThread
-                val modes=arrayOf("8 Writers / 4 Readers (legacy)","6 Writers / 4 Readers","Sequential / 4 Readers","8 Writers / 4 Readers (dynamic experimental)")
+                val modes=arrayOf("8 Writers / 4 Readers (GROW)","8 Writers / 4 Readers (FILE)","6 Writers / 4 Readers (FILE)","Sequential / 4 Readers (FILE)","8 Writers / 4 Readers (dynamic experimental)")
                 var mode=0
                 val dialog=AlertDialog.Builder(this).setTitle(if(benchmark) "Upload Benchmark" else "High-Speed Upload • COPY ONLY")
                     .setSingleChoiceItems(if(benchmark) arrayOf(if(controlled) "Forward: file, RAM, grow, paced" else if(sustained) "1 GiB • legacy vs dynamic • full size allocation probe" else if(diagnostics) "512 MiB • read diagnostics + 5 profiles" else "64 MiB sample • 1 / 4 / 6 / 8 Writers") + (if(controlled) arrayOf("Reverse: paced, grow, RAM, file") else emptyArray()) else modes,0){_,i->mode=i}
-                    .setPositiveButton("เริ่ม"){_,_->task { uploadRun(ctx,dir,items,if(benchmark) 0 else intArrayOf(8,6,1,8)[mode],benchmark,diagnostics,sustained,!benchmark && mode==3,controlled,controlled && mode==1) }}
+                    .setPositiveButton("เริ่ม"){_,_->task { uploadRun(ctx,dir,items,if(benchmark) 0 else intArrayOf(8,8,6,1,8)[mode],benchmark,diagnostics,sustained,!benchmark && mode==4,controlled,controlled && mode==1,!benchmark && mode==0) }}
                     .setNegativeButton("ยกเลิก",null).create()
                 dialog.setTitle((if(benchmark) "Benchmark" else "COPY ONLY")+" • "+files.size+" files / "+total+" bytes\n"+dir)
                 dialog.show()
             }
         }
     }
-    private fun uploadRun(ctx:CIFSContext,dir:String,items:List<UploadItem>,workers:Int,benchmark:Boolean,diagnostics:Boolean=false,sustained:Boolean=false,dynamic:Boolean=false,controlled:Boolean=false,reverse:Boolean=false) {
+    private fun uploadRun(ctx:CIFSContext,dir:String,items:List<UploadItem>,workers:Int,benchmark:Boolean,diagnostics:Boolean=false,sustained:Boolean=false,dynamic:Boolean=false,controlled:Boolean=false,reverse:Boolean=false,growUpload:Boolean=false) {
         val started=android.os.SystemClock.elapsedRealtime()
         val lines=mutableListOf(if(controlled) "CONTROLLED SMB / SAMPLE ONLY" else if(sustained) "SUSTAINED UPLOAD / SAMPLE ONLY" else if(diagnostics) "UPLOAD DIAGNOSTICS / SAMPLE ONLY" else if(benchmark) "UPLOAD BENCHMARK / SAMPLE ONLY" else "HIGH-SPEED UPLOAD / COPY ONLY","NAS: "+dir,"Source never deleted; no overwrite")
         val props=Properties().apply {
@@ -344,7 +344,9 @@ class SmbNasActivity : Activity() {
                     check()
                     if(item.directory) SmbFile(uploadUrl(dir,item.parts,true),fast).use { require(!it.exists()); it.mkdir() }
                     else {
-                        lines.add(uploadOne(fast,dir,item,if(item.size<8L*1048576) 1 else workers,false,dynamic=dynamic && item.size>=8L*1048576))
+                        lines.add("BEFORE "+uploadEnvironment())
+                        lines.add(uploadOne(fast,dir,item,if(item.size<8L*1048576) 1 else workers,false,dynamic=dynamic && item.size>=8L*1048576,grow=growUpload,controlled=true))
+                        lines.add("AFTER "+uploadEnvironment())
                         passed++
                     }
                 }
@@ -459,6 +461,16 @@ class SmbNasActivity : Activity() {
                 repeat(workers){free.add(it)}
                 val segments=mutableListOf<String>()
                 var segmentBytes=0L;var segmentStart=0L;var allocationNs=0L
+                var slowSegments=0
+                fun recordSegment(done:Long,now:Long) {
+                    val delta=done-segmentBytes
+                    if(delta<=0) return
+                    val speed=delta*1e9/(now-segmentStart).coerceAtLeast(1)/1048576
+                    val slow=delta>=64L*1048576 && speed<15.0
+                    if(slow) slowSegments++
+                    segments.add("Completed "+done+" bytes: "+String.format(java.util.Locale.US,"%.2f",speed)+" MiB/s"+if(slow) " | LOW THROUGHPUT" else "")
+                    segmentBytes=done;segmentStart=now
+                }
                 var completed=0L
                 var readNs=0L;var waitNs=0L;var shaNs=0L
                 val writeNs=java.util.concurrent.atomic.AtomicLong(0)
@@ -484,7 +496,7 @@ class SmbNasActivity : Activity() {
                             val offset=pos
                             pending[slot]=pool.submit(java.util.concurrent.Callable { try { check();val h=handles[slot];val t=System.nanoTime();h.seek(offset);h.write(b,0,n);writeNs.addAndGet(System.nanoTime()-t);n } finally { if(dynamic) free.add(slot) } })
                             pos+=n;index++
-                            if(completed-segmentBytes>=(if(controlled) 64L else 128L)*1048576) { val nowNs=System.nanoTime();segments.add("Completed "+completed+" bytes: "+String.format(java.util.Locale.US,"%.2f",(completed-segmentBytes)*1e9/(nowNs-segmentStart).coerceAtLeast(1)/1048576)+" MiB/s");segmentBytes=completed;segmentStart=nowNs }
+                            if(completed-segmentBytes>=(if(controlled) 64L else 128L)*1048576) { recordSegment(completed,System.nanoTime()) }
                             val now=android.os.SystemClock.elapsedRealtime()
                             if(now-tick>=500){compactProgress("Upload "+workers+"W",completed,size,started);tick=now}
                         }
@@ -499,7 +511,7 @@ class SmbNasActivity : Activity() {
                     handles.forEach { try{it.close()}catch(e:Exception){error=e} }
                     error?.let { throw it }
                 }
-                if(completed>segmentBytes) { val nowNs=System.nanoTime();segments.add("Completed "+completed+" bytes: "+String.format(java.util.Locale.US,"%.2f",(completed-segmentBytes)*1e9/(nowNs-segmentStart).coerceAtLeast(1)/1048576)+" MiB/s") }
+                if(completed>segmentBytes) recordSegment(completed,System.nanoTime())
                 if(allocation>size) jcifs.smb.SmbRandomAccessFile(temp,"rw").use { it.setLength(size) }
                 val copyNs=System.nanoTime()-started
                 val hash=hex(md)
@@ -518,7 +530,7 @@ class SmbNasActivity : Activity() {
                     require(final.exists() && final.length()==size) { "Publish not confirmed" }
                 }
                 fun rate(ns:Long)=String.format(java.util.Locale.US,"%.2f",size*1e9/ns.coerceAtLeast(1)/1048576)
-                return item.parts.joinToString("/")+" | MATCH | bytes="+size+" | "+workers+"W/4R | buffer="+chunk+" | channel="+channel+" | dynamic="+dynamic+" | RAM="+(ram!=null)+" | grow="+grow+" | pace="+pace+" | write="+rate(copyNs)+" verify="+rate(verifyNs)+" combined="+rate(copyNs+verifyNs)+" MiB/s\nTiming ms: read="+readNs/1000000+" wait="+waitNs/1000000+" SHA="+shaNs/1000000+" aggregate writer="+writeNs.get()/1000000+" allocation="+allocationNs/1000000+"\n"+segments.joinToString("\n")+"\nSource SHA-256: "+hash+"\nNAS SHA-256: "+nasHash
+                return item.parts.joinToString("/")+" | MATCH | bytes="+size+" | "+workers+"W/4R | buffer="+chunk+" | channel="+channel+" | dynamic="+dynamic+" | RAM="+(ram!=null)+" | grow="+grow+" | pace="+pace+" | write="+rate(copyNs)+" verify="+rate(verifyNs)+" combined="+rate(copyNs+verifyNs)+" MiB/s\nTiming ms: read="+readNs/1000000+" wait="+waitNs/1000000+" SHA="+shaNs/1000000+" aggregate writer="+writeNs.get()/1000000+" allocation="+allocationNs/1000000+"\nLow throughput segments (<15 MiB/s, >=64 MiB): "+slowSegments+"\n"+segments.joinToString("\n")+"\nSource SHA-256: "+hash+"\nNAS SHA-256: "+nasHash
             }
         } catch(e:Exception) { throw java.io.IOException("Upload incomplete: "+path,e) }
         finally {
@@ -1070,7 +1082,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.79.3\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.79.4\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
