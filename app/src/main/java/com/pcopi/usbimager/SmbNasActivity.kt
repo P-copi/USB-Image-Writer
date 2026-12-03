@@ -92,6 +92,7 @@ class SmbNasActivity : Activity() {
         button("สร้าง Full Raw IMG ใหม่บน NAS") { backupDialog() }
         button("ทดสอบความเร็ว USB / NAS (1–10 นาที)") { benchmarkDialog() }
         button("SMB Diagnostics / Pipeline (5–10 นาที)") { diagnosticsDialog() }
+        button("Advanced SMB Benchmark (5–10 นาที)") { advancedSmbDialog() }
         button("ยกเลิกงาน / หยุด Benchmark") { stop.set(true) }
         progress = label("")
         report = label("").apply { setTextIsSelectable(true) }
@@ -128,7 +129,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.70\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.71\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -730,7 +731,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.70\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.71\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
@@ -998,6 +999,119 @@ class SmbNasActivity : Activity() {
         lines.add("Elapsed seconds: "+(android.os.SystemClock.elapsedRealtime()-start)/1000)
         lines.add("End: "+if(stop.get()) "USER STOP" else if(!active()) "TIME LIMIT" else "FINISHED")
         lines.add("SMB_ONLY uses repeated synthetic data plus SHA; cache/compression may bias results. No NAS settings changed. No automatic production changes. I/O may exceed time limit.")
+        saveReport(lines.joinToString("\n"))
+    }
+
+
+    private fun advancedSmbDialog() {
+        if(busy) return
+        val ctx=context ?: return show("เชื่อมต่อ NAS ก่อน")
+        val dir=folder
+        if(dir.isEmpty() || dir==rootUrl) return show("เลือกโฟลเดอร์แชร์ก่อน")
+        AlertDialog.Builder(this).setTitle("Advanced SMB Benchmark")
+            .setMessage("ทดสอบโฟลเดอร์ที่เลือกด้วยข้อมูลจำลอง ไม่ต้องเสียบ USB; SMB signing คงเดิม")
+            .setPositiveButton("5 นาที") { _,_ -> task { advancedSmb(ctx,dir,5) } }
+            .setNeutralButton("10 นาที") { _,_ -> task { advancedSmb(ctx,dir,10) } }
+            .setNegativeButton("ยกเลิก",null).show()
+    }
+
+    private fun advancedSmb(ctx:CIFSContext,dir:String,minutes:Int) {
+        val start=android.os.SystemClock.elapsedRealtime()
+        val deadline=start+minutes*60000L
+        val lines=mutableListOf("ADVANCED SMB BENCHMARK / SYNTHETIC SAMPLE ONLY","Folder: "+dir,"Target minutes: "+minutes,"SMB signing enforced; configured SMB202–SMB311")
+        fun active()=!stop.get() && android.os.SystemClock.elapsedRealtime()<deadline
+        fun guard(){ require(active()) { "Stopped or time limit" } }
+        fun fmt(v:Double)=String.format(java.util.Locale.US,"%.2f",v)
+        fun rate(n:Long,ns:Long)=if(ns>0) n*1e9/ns/1048576 else 0.0
+        fun stage(s:String){ runOnUiThread { if(!isDestroyed) progress.text=s } }
+        try {
+            val cm=getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val caps=cm.getNetworkCapabilities(cm.activeNetwork)
+            lines.add("Active network Wi-Fi: "+(caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)))
+            lines.add("Android estimated link bandwidth kbps down/up: "+caps?.linkDownstreamBandwidthKbps+"/"+caps?.linkUpstreamBandwidthKbps)
+            val wm=applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager
+            val wi=wm.connectionInfo
+            lines.add("Wi-Fi frequency MHz: "+wi.frequency+"; RSSI dBm: "+wi.rssi+"; link Mbps: "+wi.linkSpeed)
+        } catch(e:Exception) { lines.add("Wi-Fi metrics unavailable: "+e.javaClass.simpleName) }
+        val sample=if(minutes==5) 16*1048576 else 32*1048576
+        val payload=ByteArray(sample)
+        java.util.Random(710L).nextBytes(payload)
+        val expected=hex(MessageDigest.getInstance("SHA-256").apply { update(payload) })
+        var best=0.0; var bestLabel="NONE"
+        for((send,receive,workers) in listOf(65536 to 65536,262144 to 262144,1048576 to 1048576).map { Triple(it.first,it.second,1) }+listOf(Triple(1048576,1048576,2))) {
+            if(!active()) break
+            val label="Requested send/receive "+send/1024+"/"+receive/1024+" KiB; streams="+workers
+            stage(label)
+            val props=Properties().apply {
+                setProperty("jcifs.smb.client.minVersion","SMB202")
+                setProperty("jcifs.smb.client.maxVersion","SMB311")
+                setProperty("jcifs.smb.client.signingEnforced","true")
+                setProperty("jcifs.smb.client.responseTimeout","60000")
+                setProperty("jcifs.smb.client.soTimeout","90000")
+                setProperty("jcifs.smb.client.connTimeout","15000")
+                setProperty("jcifs.smb.client.snd_buf_size",send.toString())
+                setProperty("jcifs.smb.client.rcv_buf_size",receive.toString())
+            }
+            val base=BaseContext(PropertyConfiguration(props))
+            val test=base.withCredentials(ctx.credentials)
+            val paths=List(workers){dir.trimEnd('/')+"/smb-bench-"+java.util.UUID.randomUUID()+".partial"}
+            val owned=java.util.Collections.synchronizedList(mutableListOf<String>())
+            val executor=java.util.concurrent.Executors.newFixedThreadPool(workers)
+            try {
+                lines.add(label+" | config send/receive bytes="+test.config.sendBufferSize+"/"+test.config.receiveBufferSize)
+                val t=System.nanoTime()
+                val writes=paths.map { path -> executor.submit(java.util.concurrent.Callable {
+                    SmbFile(path,test).use { file ->
+                        guard(); file.createNewFile(); owned.add(path)
+                        file.outputStream.use { out ->
+                            var pos=0
+                            while(pos<sample) {
+                                guard(); val n=minOf(1048576,sample-pos)
+                                out.write(payload,pos,n); pos+=n
+                            }
+                            out.flush()
+                        }
+                    }
+                    true
+                }) }
+                writes.forEach { it.get() }
+                val writeNs=System.nanoTime()-t
+                val vt=System.nanoTime()
+                val reads=paths.map { path -> executor.submit(java.util.concurrent.Callable {
+                    SmbFile(path,test).use { file ->
+                        val md=MessageDigest.getInstance("SHA-256")
+                        val b=ByteArray(1048576); var pos=0L
+                        file.inputStream.use { input ->
+                            while(pos<sample) {
+                                guard(); val n=input.read(b,0,minOf(b.size.toLong(),sample-pos).toInt())
+                                require(n>0); md.update(b,0,n); pos+=n
+                            }
+                        }
+                        pos==sample.toLong() && file.length()==pos && hex(md)==expected
+                    }
+                }) }
+                val match=reads.map { it.get() }.all { it }
+                val readNs=System.nanoTime()-vt
+                val bytes=sample.toLong()*workers
+                val w=rate(bytes,writeNs); val r=rate(bytes,readNs)
+                lines.add(label+" | "+(if(match) "MATCH" else "MISMATCH")+" | bytes="+bytes+" | write="+fmt(w)+" verify="+fmt(r)+" MiB/s")
+                if(match && w>0 && r>0) {
+                    val combined=1/(1/w+1/r)
+                    if(combined>best){best=combined;bestLabel=label}
+                }
+            } catch(e:Exception) { lines.add(label+" | INCOMPLETE: "+e.javaClass.simpleName+" "+(e.message ?: "").take(160)) }
+            finally {
+                executor.shutdown()
+                while(!executor.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) { }
+                owned.forEach { path -> if(runCatching { SmbFile(path,test).use { it.delete() } }.isFailure) lines.add("Cleanup failed: "+path) }
+                runCatching { base.close() }
+            }
+        }
+        lines.add("Fastest observed verified profile: "+bestLabel)
+        if(best>0) lines.add("Aggregate write+verify throughput: "+fmt(best)+" MiB/s")
+        lines.add("Elapsed seconds: "+(android.os.SystemClock.elapsedRealtime()-start)/1000)
+        lines.add("Configured buffers only; negotiated dialect and actual wire request sizes not measured. Parallel streams may share transport; aggregate throughput is not single IMG speed.")
+        lines.add("Repeat in a different NAS folder for storage comparison. No NAS settings changed. No production changes. I/O may exceed time limit.")
         saveReport(lines.joinToString("\n"))
     }
 
