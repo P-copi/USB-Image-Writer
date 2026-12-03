@@ -139,7 +139,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.79.8\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.79.9\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -465,6 +465,7 @@ class SmbNasActivity : Activity() {
                 var barrierCount=0L;var barrierNs=0L
                 var windowMiB=if(orderedMiB<0) 2 else orderedMiB
                 var windowStart=0L;var trialStart=0L;var trialTime=0L;var baselineRate=0.0;var locked=false
+                var bestWindow=2;var bestRate=0.0;var windowSlow=0;var retried=false;var goodStreak=0
                 val windowLog=mutableListOf<String>()
                 var slowStreak=0;var resets=0;var resetAt=0L;var recoveryNs=0L
                 var recoveryBase:BaseContext?=null
@@ -550,18 +551,45 @@ class SmbNasActivity : Activity() {
                                     if(trialTime!=0L && delta>=256L*1048576 && size-pos>=256L*1048576) {
                                         val rate=delta*1e9/(now-trialTime).coerceAtLeast(1)/1048576
                                         val old=windowMiB
-                                        if(windowMiB==2) {baselineRate=rate;windowMiB=4}
-                                        else {if(rate<baselineRate*1.05 || rate<15.0) windowMiB=2;locked=true}
+                                        if(retried) {
+                                            if(rate<bestRate*1.05 || rate<15.0) windowMiB=2
+                                            locked=true
+                                        } else if(windowMiB==2) {
+                                            baselineRate=rate;bestRate=rate;bestWindow=2;windowMiB=4
+                                        } else if(windowMiB==4) {
+                                            if(rate>=bestRate*1.05 && rate>=15.0){bestRate=rate;bestWindow=4}
+                                            windowMiB=8
+                                        } else {
+                                            if(rate>=bestRate*1.05 && rate>=15.0){bestRate=rate;bestWindow=8}
+                                            windowMiB=bestWindow;locked=true
+                                        }
+                                        windowSlow=0;goodStreak=0
                                         windowLog.add("WINDOW "+old+" MiB rate="+String.format(java.util.Locale.US,"%.2f",rate)+" -> "+windowMiB+" MiB at "+pos+" locked="+locked)
                                         trialStart=pos;trialTime=now
                                     }
                                 }
                                 if(orderedMiB<0 && windowMiB>2 && pos-segmentBytes>=64L*1048576) {
                                     val speed=(pos-segmentBytes)*1e9/(System.nanoTime()-segmentStart).coerceAtLeast(1)/1048576
-                                    if(speed<15.0) {windowLog.add("WINDOW fallback 2 MiB at "+pos+" rate="+speed);windowMiB=2;locked=true}
+                                    if(speed<15.0) windowSlow++ else windowSlow=0
+                                    if(windowSlow>=2) {
+                                        windowLog.add("WINDOW fallback 2 MiB at "+pos+" rate="+speed+"; "+uploadEnvironment())
+                                        windowMiB=2;locked=true;windowSlow=0;goodStreak=0
+                                    }
                                 }
                             }
-                            if(completed-segmentBytes>=(if(controlled) 64L else 128L)*1048576) { recordSegment(completed,System.nanoTime()) }
+                            if(completed-segmentBytes>=(if(controlled) 64L else 128L)*1048576) {
+                                val nowNs=System.nanoTime()
+                                val speed=(completed-segmentBytes)*1e9/(nowNs-segmentStart).coerceAtLeast(1)/1048576
+                                if(orderedMiB<0 && locked && windowMiB==2 && !retried && completed==pos) {
+                                    if(speed>=23.0) goodStreak++ else goodStreak=0
+                                    if(goodStreak>=4 && size-pos>=512L*1048576) {
+                                        retried=true;locked=false;bestRate=speed;windowMiB=4;trialStart=pos;trialTime=nowNs;windowSlow=0
+                                        windowLog.add("WINDOW bounded retry 4 MiB at "+pos+"; "+uploadEnvironment())
+                                    }
+                                }
+                                recordSegment(completed,nowNs)
+                                if(orderedMiB<0 && segments.size%4==0) windowLog.add("ENV at "+completed+" bytes; "+uploadEnvironment())
+                            }
                             val now=android.os.SystemClock.elapsedRealtime()
                             if(now-tick>=500){compactProgress("Upload "+workers+"W",completed,size,started);tick=now}
                         }
@@ -1167,7 +1195,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.79.8\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.79.9\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()

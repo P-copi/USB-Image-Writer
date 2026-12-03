@@ -1,0 +1,2 @@
+# Verified adaptive verify checkpoint
+Source commit 980da8b14e261fa4b82ef539a91b991efb5c9a71. User full test 2026-12-03 21:28:39 +0700. External USB3 SMB, 3879731200 bytes, 8W/8R, adaptive ordered fallback to 2 MiB, 1818 barriers, two slow segments, zero recoveries. Write 21.19, verify 29.15 (including probes), combined 12.27 MiB/s, elapsed 301703 ms. Probe 4R 15.01, 6R 25.44, 8R 28.54 MiB/s. SHA-256 both 20044019736e90f0cbe17f94e7831679039b2f30d10328ac8c13e77ce2cc9a9f. PASS. One full test; cache and Wi-Fi variation remain possible. Preserve fixed modes.
