@@ -1,0 +1,2 @@
+# Upload baseline
+Commit 3b851661aae15d290e0cf90af9cdcc9c52842c03. Full test 2026-12-03 23:11:49 +0700, 3879731200 bytes, 8W/12R, final window 8 MiB, write 26.74 verify 37.46 combined 15.60 MiB/s, elapsed 237594 ms. 503 barriers, 31833 ms barrier wait, zero slow segments and recoveries. SHA-256 both 20044019736e90f0cbe17f94e7831679039b2f30d10328ac8c13e77ce2cc9a9f. PASS. Multi-file/folder not yet device-tested.
