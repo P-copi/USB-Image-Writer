@@ -1,0 +1,2 @@
+# Adaptive ordered checkpoint
+Source commit f6775e89da53e9a051c2ecf44c80b4e9c716c0a0. User full test 2026-12-03 21:08:43 +0700. External USB3 SMB, 3879731200 bytes, 8W/4R, adaptive 2 to 4 MiB, 990 barriers, one slow segment, zero recoveries. Write 25.84, verify 17.59, combined 10.46 MiB/s, elapsed 353746 ms. SHA-256 both 20044019736e90f0cbe17f94e7831679039b2f30d10328ac8c13e77ce2cc9a9f. PASS. Initial warmup biases window comparison; one test only. Preserve fixed modes.
