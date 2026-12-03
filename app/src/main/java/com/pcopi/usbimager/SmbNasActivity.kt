@@ -133,7 +133,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.76\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.77\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -636,6 +636,13 @@ class SmbNasActivity : Activity() {
                             .setPositiveButton("ปิด",null).show()
                     }
                 })
+                val modes=android.widget.RadioGroup(this).apply { orientation=android.widget.RadioGroup.VERTICAL }
+                val choices=listOf("เร็วสูง 8 Writers / 4 Readers","ลดภาระ 6 Writers / 4 Readers","ระบบเดิม Sequential")
+                choices.forEachIndexed { i,label ->
+                    modes.addView(android.widget.RadioButton(this).apply { id=100+i; text=label })
+                }
+                modes.check(100)
+                panel.addView(modes)
                 val scroll=ScrollView(this).apply { addView(panel) }
                 val dialog=AlertDialog.Builder(this).setTitle("สร้าง Compact IMG + TXT")
                     .setView(scroll).setNegativeButton("ยกเลิก",null)
@@ -648,7 +655,8 @@ class SmbNasActivity : Activity() {
                             input.error="ชื่อไฟล์ไม่ถูกต้อง"
                         } else {
                             dialog.dismiss()
-                            task { compactBackup(ctx,d,dir,name,plan,identity) }
+                            val workers=when(modes.checkedRadioButtonId){100->8;101->6;else->0}
+                            task { compactBackup(ctx,d,dir,name,plan,identity,workers) }
                         }
                     }
                 }
@@ -656,7 +664,24 @@ class SmbNasActivity : Activity() {
             }
         }
     }
-    private fun compactBackup(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,name:String,plan:PrefixPlan,identity:ArcIdentity) {
+    private fun compactBackup(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,name:String,plan:PrefixPlan,identity:ArcIdentity,workers:Int=0) {
+        if(workers>0) {
+            val props=Properties().apply {
+                setProperty("jcifs.smb.client.minVersion","SMB202")
+                setProperty("jcifs.smb.client.maxVersion","SMB311")
+                setProperty("jcifs.smb.client.signingEnforced","true")
+                setProperty("jcifs.smb.client.responseTimeout","60000")
+                setProperty("jcifs.smb.client.soTimeout","90000")
+                setProperty("jcifs.smb.client.connTimeout","15000")
+                setProperty("jcifs.smb.client.snd_buf_size","65536")
+                setProperty("jcifs.smb.client.rcv_buf_size","65536")
+            }
+            val connection=BaseContext(PropertyConfiguration(props))
+            try { compactBackupEngine(connection.withCredentials(ctx.credentials),d,dir,name,plan,identity,workers) }
+            finally { runCatching { connection.close() } }
+        } else compactBackupEngine(ctx,d,dir,name,plan,identity,0)
+    }
+    private fun compactBackupEngine(ctx:CIFSContext,d:android.hardware.usb.UsbDevice,dir:String,name:String,plan:PrefixPlan,identity:ArcIdentity,workers:Int) {
         val jobStarted=android.os.SystemClock.elapsedRealtime()
         val current=prefixPlan(d)
         require(readIdentity(d).config==identity.config) { "Config changed" }
@@ -673,6 +698,8 @@ class SmbNasActivity : Activity() {
                     val md=MessageDigest.getInstance("SHA-256")
                     val started=android.os.SystemClock.elapsedRealtime()
                     var usbNs=0L; var shaNs=0L; var writeNs=0L
+                    if(workers>0) parallelCompactWrite(temp,d,plan,workers,md)
+                    else {
                     UsbRawDevice.open(usb,d).use { raw ->
                         raw.init()
                         require(raw.blockSize==512 && raw.capacityBytes==plan.capacity) { "USB geometry changed" }
@@ -702,11 +729,14 @@ class SmbNasActivity : Activity() {
                             val t=System.nanoTime(); out.flush(); writeNs+=System.nanoTime()-t
                         }
                     }
+                    }
                     val sourceHash=hex(md)
                     val copyMs=android.os.SystemClock.elapsedRealtime()-started
                     val verifyStarted=android.os.SystemClock.elapsedRealtime()
                     val verifyMd=MessageDigest.getInstance("SHA-256")
                     var verifyReadNs=0L; var verifyShaNs=0L; var verifiedBytes=0L; var lastUi=0L
+                    if(workers>0) verifiedBytes=parallelCompactVerify(temp,plan.bytes,verifyMd)
+                    else {
                     temp.inputStream.use { input ->
                         val buffer=ByteArray(1024*1024)
                         while(true) {
@@ -728,14 +758,15 @@ class SmbNasActivity : Activity() {
                             }
                         }
                     }
+                    }
                     val verified=verifiedBytes to hex(verifyMd)
                     val verifyMs=android.os.SystemClock.elapsedRealtime()-verifyStarted
-                    val timings="Performance (ms): USB read="+usbNs/1000000+"; source SHA="+shaNs/1000000+"; SMB buffered write/flush="+writeNs/1000000+"; copy wall="+copyMs+"; NAS read="+verifyReadNs/1000000+"; verify SHA="+verifyShaNs/1000000+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted)+"\nBuffers: USB 256 KiB / SMB write 1 MiB / verify 1 MiB"
+                    val timings=if(workers>0) "Mode: "+workers+" Writers / 4 Readers; SMB signing enforced; USB buffer 256 KiB per writer; verify 1 MiB per reader\nPerformance (ms): copy wall="+copyMs+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted) else "Mode: Sequential legacy\nPerformance (ms): USB read="+usbNs/1000000+"; source SHA="+shaNs/1000000+"; SMB buffered write/flush="+writeNs/1000000+"; copy wall="+copyMs+"; NAS read="+verifyReadNs/1000000+"; verify SHA="+verifyShaNs/1000000+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted)+"\nBuffers: USB 256 KiB / SMB write 1 MiB / verify 1 MiB"
                     check()
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.76\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.77\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
@@ -757,6 +788,113 @@ class SmbNasActivity : Activity() {
         }
     }
 
+
+
+    private fun parallelCompactWrite(file:SmbFile,d:android.hardware.usb.UsbDevice,plan:PrefixPlan,workers:Int,md:MessageDigest) {
+        require(workers==6 || workers==8)
+        val started=System.nanoTime()
+        val chunk=262144
+        val pool=java.util.concurrent.Executors.newFixedThreadPool(workers)
+        val handles=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
+        val buffers=List(workers){ByteArray(chunk)}
+        val pending=arrayOfNulls<java.util.concurrent.Future<Int>>(workers)
+        var completed=0L; var lba=0L; var phase="NAS allocation"
+        try {
+            check()
+            jcifs.smb.SmbRandomAccessFile(file,"rw").use { it.setLength(plan.bytes) }
+            repeat(workers){handles.add(jcifs.smb.SmbRandomAccessFile(file,"rw"))}
+            phase="USB open/init"
+            UsbRawDevice.open(usb,d).use { raw ->
+                raw.init()
+                require(raw.blockSize==512 && raw.capacityBytes==plan.capacity) { "USB geometry changed" }
+                val m=ByteArray(512)
+                raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
+                require(m.contentEquals(plan.mbr)) { "USB MBR changed" }
+                var pos=0L; var index=0; var tick=0L
+                while(pos<plan.bytes) {
+                    check()
+                    val slot=index%workers
+                    phase="NAS writer wait"
+                    completed+=(pending[slot]?.get() ?: 0)
+                    val b=buffers[slot]; val n=minOf(chunk.toLong(),plan.bytes-pos).toInt()
+                    phase="USB read"; lba=pos/512
+                    raw.blockDevice.read(lba,java.nio.ByteBuffer.wrap(b,0,n))
+                    if(pos==0L) require(b.copyOfRange(0,512).contentEquals(m)) { "USB bulk MBR mismatch" }
+                    md.update(b,0,n)
+                    val offset=pos
+                    phase="NAS dispatch"
+                    pending[slot]=pool.submit(java.util.concurrent.Callable {
+                        check(); val h=handles[slot]; h.seek(offset); h.write(b,0,n); n
+                    })
+                    pos+=n; index++
+                    val now=android.os.SystemClock.elapsedRealtime()
+                    if(now-tick>=500) { compactProgress("Backup "+workers+"W",completed,plan.bytes,started); tick=now }
+                }
+                phase="NAS final writer wait"
+                pending.forEach { completed+=(it?.get() ?: 0) }
+                require(completed==plan.bytes) { "Write count mismatch" }
+                phase="USB final MBR"; lba=0
+                raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
+                require(m.contentEquals(plan.mbr)) { "USB MBR changed during backup" }
+            }
+        } catch(e:Exception) { throw java.io.IOException("Parallel backup stage="+phase+" last USB LBA="+lba,e) }
+        finally {
+            pool.shutdown()
+            while(!pool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) { }
+            var error:Exception?=null
+            handles.forEach { try { it.close() } catch(e:Exception){error=e} }
+            error?.let { throw it }
+        }
+        compactProgress("Backup "+workers+"W",completed,plan.bytes,started)
+    }
+
+    private fun parallelCompactVerify(file:SmbFile,size:Long,md:MessageDigest):Long {
+        val started=System.nanoTime()
+        require(file.length()==size) { "NAS size mismatch before verify" }
+        val readers=4; val chunk=1048576
+        val pool=java.util.concurrent.Executors.newFixedThreadPool(readers)
+        val handles=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
+        val buffers=List(readers){ByteArray(chunk)}
+        var pos=0L; var tick=0L
+        try {
+            repeat(readers){handles.add(jcifs.smb.SmbRandomAccessFile(file,"r"))}
+            while(pos<size) {
+                check()
+                val batch=mutableListOf<Pair<Int,java.util.concurrent.Future<Boolean>>>()
+                var next=pos
+                for(slot in 0 until readers) {
+                    if(next>=size) break
+                    val offset=next; val n=minOf(chunk.toLong(),size-next).toInt()
+                    batch.add(n to pool.submit(java.util.concurrent.Callable {
+                        check(); val h=handles[slot]; h.seek(offset); h.readFully(buffers[slot],0,n); true
+                    }))
+                    next+=n
+                }
+                for((slot,entry) in batch.withIndex()) {
+                    entry.second.get(); md.update(buffers[slot],0,entry.first); pos+=entry.first
+                }
+                val now=android.os.SystemClock.elapsedRealtime()
+                if(now-tick>=500 || pos==size){compactProgress("Verify 4R",pos,size,started);tick=now}
+            }
+        } catch(e:Exception){throw java.io.IOException("Parallel verify failed at ordered byte "+pos,e)}
+        finally {
+            pool.shutdown()
+            while(!pool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) { }
+            var error:Exception?=null
+            handles.forEach { try { it.close() } catch(e:Exception){error=e} }
+            error?.let { throw it }
+        }
+        require(file.length()==size) { "NAS size changed during verify" }
+        return pos
+    }
+
+    private fun compactProgress(label:String,done:Long,total:Long,started:Long) {
+        val seconds=((System.nanoTime()-started)/1e9).coerceAtLeast(0.001)
+        val rate=done/seconds
+        val eta=if(rate>0) ((total-done)/rate).toLong().toString()+"s" else "--"
+        val msg=label+": "+done+" / "+total+" ("+(done*100/total)+"%) • "+String.format(java.util.Locale.US,"%.2f",rate/1048576)+" MiB/s • ETA "+eta
+        runOnUiThread { if(!isDestroyed) progress.text=msg }
+    }
 
     private fun benchmarkDialog() {
         if(busy) return
