@@ -133,7 +133,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.77\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.78\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -698,7 +698,8 @@ class SmbNasActivity : Activity() {
                     val md=MessageDigest.getInstance("SHA-256")
                     val started=android.os.SystemClock.elapsedRealtime()
                     var usbNs=0L; var shaNs=0L; var writeNs=0L
-                    if(workers>0) parallelCompactWrite(temp,d,plan,workers,md)
+                    val recoveryLog=mutableListOf<String>()
+                    if(workers>0) parallelCompactWrite(temp,d,plan,identity,workers,md,recoveryLog)
                     else {
                     UsbRawDevice.open(usb,d).use { raw ->
                         raw.init()
@@ -761,12 +762,12 @@ class SmbNasActivity : Activity() {
                     }
                     val verified=verifiedBytes to hex(verifyMd)
                     val verifyMs=android.os.SystemClock.elapsedRealtime()-verifyStarted
-                    val timings=if(workers>0) "Mode: "+workers+" Writers / 4 Readers; SMB signing enforced; USB buffer 256 KiB per writer; verify 1 MiB per reader\nPerformance (ms): copy wall="+copyMs+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted) else "Mode: Sequential legacy\nPerformance (ms): USB read="+usbNs/1000000+"; source SHA="+shaNs/1000000+"; SMB buffered write/flush="+writeNs/1000000+"; copy wall="+copyMs+"; NAS read="+verifyReadNs/1000000+"; verify SHA="+verifyShaNs/1000000+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted)+"\nBuffers: USB 256 KiB / SMB write 1 MiB / verify 1 MiB"
+                    val timings=if(workers>0) "Mode: "+workers+" Writers / 4 Readers; SMB signing enforced; USB buffer 256 KiB per writer; verify 1 MiB per reader\nPerformance (ms): copy wall="+copyMs+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted)+"\nUSB recoveries: "+recoveryLog.size+"\n"+recoveryLog.joinToString("\n") else "Mode: Sequential legacy\nPerformance (ms): USB read="+usbNs/1000000+"; source SHA="+shaNs/1000000+"; SMB buffered write/flush="+writeNs/1000000+"; copy wall="+copyMs+"; NAS read="+verifyReadNs/1000000+"; verify SHA="+verifyShaNs/1000000+"; verify wall="+verifyMs+"; preflight through verify="+(android.os.SystemClock.elapsedRealtime()-jobStarted)+"\nBuffers: USB 256 KiB / SMB write 1 MiB / verify 1 MiB"
                     check()
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.77\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.78\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
@@ -790,7 +791,7 @@ class SmbNasActivity : Activity() {
 
 
 
-    private fun parallelCompactWrite(file:SmbFile,d:android.hardware.usb.UsbDevice,plan:PrefixPlan,workers:Int,md:MessageDigest) {
+    private fun parallelCompactWrite(file:SmbFile,d:android.hardware.usb.UsbDevice,plan:PrefixPlan,identity:ArcIdentity,workers:Int,md:MessageDigest,recoveryLog:MutableList<String>) {
         require(workers==6 || workers==8)
         val started=System.nanoTime()
         val chunk=262144
@@ -798,27 +799,68 @@ class SmbNasActivity : Activity() {
         val handles=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
         val buffers=List(workers){ByteArray(chunk)}
         val pending=arrayOfNulls<java.util.concurrent.Future<Int>>(workers)
+        var raw:UsbRawDevice?=null
+        var attempts=0
         var completed=0L; var lba=0L; var phase="NAS allocation"
         try {
             check()
             jcifs.smb.SmbRandomAccessFile(file,"rw").use { it.setLength(plan.bytes) }
             repeat(workers){handles.add(jcifs.smb.SmbRandomAccessFile(file,"rw"))}
             phase="USB open/init"
-            UsbRawDevice.open(usb,d).use { raw ->
-                raw.init()
-                require(raw.blockSize==512 && raw.capacityBytes==plan.capacity) { "USB geometry changed" }
-                val m=ByteArray(512)
-                raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
-                require(m.contentEquals(plan.mbr)) { "USB MBR changed" }
+            fun openChecked():UsbRawDevice {
+                check()
+                val attached=usb.deviceList[d.deviceName] ?: throw java.io.IOException("Original USB detached; reattach and restart")
+                require(attached.deviceId==d.deviceId && attached.vendorId==d.vendorId && attached.productId==d.productId) { "USB identity changed" }
+                val candidate=UsbRawDevice.open(usb,attached)
+                try {
+                    candidate.init()
+                    require(candidate.blockSize==512 && candidate.capacityBytes==plan.capacity) { "USB geometry changed" }
+                    val m=ByteArray(512)
+                    candidate.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
+                    require(m.contentEquals(plan.mbr)) { "USB MBR changed" }
+                    return candidate
+                } catch(e:Exception) { candidate.close(); throw e }
+            }
+            raw=openChecked()
+            val m=plan.mbr
+            val anchor=ByteArray(262144)
+            raw!!.blockDevice.read(0,java.nio.ByteBuffer.wrap(anchor))
+            require(anchor.copyOfRange(0,512).contentEquals(m)) { "USB bulk MBR mismatch" }
+            run {
                 var pos=0L; var index=0; var tick=0L
                 while(pos<plan.bytes) {
                     check()
                     val slot=index%workers
                     phase="NAS writer wait"
                     completed+=(pending[slot]?.get() ?: 0)
+                    pending[slot]=null
                     val b=buffers[slot]; val n=minOf(chunk.toLong(),plan.bytes-pos).toInt()
                     phase="USB read"; lba=pos/512
-                    raw.blockDevice.read(lba,java.nio.ByteBuffer.wrap(b,0,n))
+                    while(true) {
+                        try {
+                            raw!!.blockDevice.read(lba,java.nio.ByteBuffer.wrap(b,0,n))
+                            break
+                        } catch(e:java.io.IOException) {
+                            check()
+                            if(attempts>=3) throw java.io.IOException("USB recovery limit at LBA="+lba,e)
+                            attempts++
+                            phase="USB recovery drain"
+                            pending.indices.forEach { i -> completed+=(pending[i]?.get() ?: 0); pending[i]=null }
+                            raw?.close(); raw=null
+                            val msg="USB recovery "+attempts+"/3 at LBA "+lba
+                            runOnUiThread { if(!isDestroyed) progress.text=msg }
+                            Thread.sleep(750)
+                            check()
+                            phase="USB recovery identity"
+                            require(readIdentity(d).config==identity.config) { "USB config changed during recovery" }
+                            raw=openChecked()
+                            val probe=ByteArray(anchor.size)
+                            raw!!.blockDevice.read(0,java.nio.ByteBuffer.wrap(probe))
+                            require(probe.contentEquals(anchor)) { "USB anchor changed during recovery" }
+                            phase="USB read"
+                            recoveryLog.add("Reopened USB session at LBA="+lba+" attempt="+attempts+" cause="+(e.message ?: "IOException"))
+                        }
+                    }
                     if(pos==0L) require(b.copyOfRange(0,512).contentEquals(m)) { "USB bulk MBR mismatch" }
                     md.update(b,0,n)
                     val offset=pos
@@ -834,11 +876,13 @@ class SmbNasActivity : Activity() {
                 pending.forEach { completed+=(it?.get() ?: 0) }
                 require(completed==plan.bytes) { "Write count mismatch" }
                 phase="USB final MBR"; lba=0
-                raw.blockDevice.read(0,java.nio.ByteBuffer.wrap(m))
-                require(m.contentEquals(plan.mbr)) { "USB MBR changed during backup" }
+                val finalMbr=ByteArray(512)
+                raw!!.blockDevice.read(0,java.nio.ByteBuffer.wrap(finalMbr))
+                require(finalMbr.contentEquals(plan.mbr)) { "USB MBR changed during backup" }
             }
         } catch(e:Exception) { throw java.io.IOException("Parallel backup stage="+phase+" last USB LBA="+lba,e) }
         finally {
+            raw?.close()
             pool.shutdown()
             while(!pool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) { }
             var error:Exception?=null
