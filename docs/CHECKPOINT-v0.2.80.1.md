@@ -1,0 +1,2 @@
+# Adaptive download checkpoint
+Commit 529fc2f867ca51c8cf92242bec45b20883ef3cd6. User test 2026-12-04 06:23:03 +0700, 3879731200 bytes, 16R 1 MiB pipeline, download 47.58 (includes probes), verify 613.42, combined 44.16 MiB/s, elapsed 83992 ms. Probes 8R/1 28.47, 12R/1 35.57, 16R/1 43.84, 12R/2 39.24, 16R/2 39.51. Both SHA-256 20044019736e90f0cbe17f94e7831679039b2f30d10328ac8c13e77ce2cc9a9f. PASS. Battery unchanged 36.7 C. Multi-file and cancellation not yet tested.

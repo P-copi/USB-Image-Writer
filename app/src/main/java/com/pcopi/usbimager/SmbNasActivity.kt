@@ -141,7 +141,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.80.1\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.80.2\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -316,8 +316,8 @@ class SmbNasActivity : Activity() {
             runOnUiThread {
                 var mode=0
                 AlertDialog.Builder(this).setTitle("DOWNLOAD / COPY ONLY • "+plan.count{!it.directory}+" files / "+total+" bytes")
-                    .setSingleChoiceItems(arrayOf("Adaptive 8/12/16 Readers + Pipeline","8 Readers","10 Readers","12 Readers (original)","16 Readers / 1 MiB Pipeline","12 Readers / 2 MiB Pipeline","16 Readers / 2 MiB Pipeline"),0){_,i->mode=i}
-                    .setPositiveButton("เริ่ม"){_,_->task { downloadRun(ctx,tree,plan,intArrayOf(0,8,10,12,16,12,16)[mode],if(mode>=5) 2097152 else 1048576,mode==0 || mode>=4) }}
+                    .setSingleChoiceItems(arrayOf("Smart Profile / 16R default + Pipeline","Adaptive 8/12/16 Readers + Pipeline","8 Readers","10 Readers","12 Readers (original)","16 Readers / 1 MiB Pipeline","12 Readers / 2 MiB Pipeline","16 Readers / 2 MiB Pipeline","20 Readers / 1 MiB Pipeline (experimental)","24 Readers / 1 MiB Pipeline (experimental)"),0){_,i->mode=i}
+                    .setPositiveButton("เริ่ม"){_,_->task { downloadRun(ctx,tree,plan,intArrayOf(-1,0,8,10,12,16,12,16,20,24)[mode],if(mode==6 || mode==7) 2097152 else 1048576,mode<=1 || mode>=5) }}
                     .setNegativeButton("ยกเลิก",null).show()
             }
         }
@@ -355,9 +355,14 @@ class SmbNasActivity : Activity() {
         try {
             val md=MessageDigest.getInstance("SHA-256")
             val start=System.nanoTime()
-            var readers=if(requestedReaders==0) 12 else requestedReaders
-            var chunk=requestedChunk
+            val profileKey="download_profile_"+Uri.parse(item.url).host+"_"+item.url.removePrefix("smb://").substringAfter('/').substringBefore('/')
+            val profilePrefs=getSharedPreferences("download_profiles",MODE_PRIVATE)
+            val remembered=profilePrefs.getString(profileKey,"16:1048576")?.split(':') ?: emptyList()
+            var readers=when(requestedReaders){-1->remembered.getOrNull(0)?.toIntOrNull()?.takeIf{it in listOf(8,12,16)} ?: 16;0->12;else->requestedReaders}
+            var chunk=if(requestedReaders==-1) remembered.getOrNull(1)?.toIntOrNull()?.takeIf{it==1048576 || it==2097152} ?: 1048576 else requestedChunk
             val probes=mutableListOf<String>()
+            var activeReaders=readers
+            var slow=0;var segmentBytes=0L;var segmentStart=0L
             SmbFile(item.url,ctx).use { file ->
                 require(file.length()==item.size && file.lastModified()==item.modified) { "NAS source changed" }
                 if(requestedReaders==0 && item.size>=512L*1048576) {
@@ -373,6 +378,7 @@ class SmbNasActivity : Activity() {
                         if(rate>best*1.05){best=rate;readers=r;chunk=c}
                     }
                 }
+                activeReaders=readers
                 val pool=java.util.concurrent.Executors.newFixedThreadPool(readers)
                 val handles=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
                 val buffers=List(readers*(if(pipeline) 2 else 1)){ByteArray(chunk)}
@@ -381,9 +387,10 @@ class SmbNasActivity : Activity() {
                     val fd=contentResolver.openFileDescriptor(tmp,"w") ?: error("Cannot open partial")
                     android.os.ParcelFileDescriptor.AutoCloseOutputStream(fd).use { output ->
                         var pos=0L;var next=0L
+                        segmentStart=System.nanoTime()
                         fun submit(bank:Int):List<Pair<Int,java.util.concurrent.Future<Boolean>>> {
                             val batch=mutableListOf<Pair<Int,java.util.concurrent.Future<Boolean>>>()
-                            for(slot in 0 until readers) {
+                            for(slot in 0 until activeReaders) {
                                 if(next>=item.size) break
                                 val offset=next;val n=minOf(chunk.toLong(),item.size-next).toInt()
                                 val buffer=buffers[bank*readers+slot]
@@ -402,7 +409,20 @@ class SmbNasActivity : Activity() {
                                 check();val buffer=buffers[bank*readers+slot]
                                 output.write(buffer,0,entry.first);md.update(buffer,0,entry.first);pos+=entry.first
                             }
-                            compactProgress("Download "+readers+"R",pos,item.size,start)
+                            if(pos-segmentBytes>=64L*1048576 || pos==item.size) {
+                                val now=System.nanoTime();val delta=pos-segmentBytes
+                                val speed=delta*1e9/(now-segmentStart).coerceAtLeast(1)/1048576
+                                if(probes.size<2048) probes.add("DOWNLOAD SEGMENT "+pos+" bytes: "+String.format(java.util.Locale.US,"%.2f",speed)+" MiB/s; "+activeReaders+"R")
+                                if(delta>=64L*1048576) {
+                                    slow=if(speed<20.0) slow+1 else 0
+                                    if(requestedReaders==-1 && slow>=2 && activeReaders>8) {
+                                        activeReaders=if(activeReaders>12) 12 else 8;slow=0
+                                        probes.add("SMART FALLBACK "+activeReaders+"R at "+pos)
+                                    }
+                                }
+                                segmentBytes=pos;segmentStart=now
+                            }
+                            compactProgress("Download "+activeReaders+"R",pos,item.size,start)
                             bank=nextBank;batch=if(pipeline) ahead else submit(bank)
                         }
                         require(pos==item.size)
@@ -430,6 +450,8 @@ class SmbNasActivity : Activity() {
             published=true
             val meta=uploadMeta(final)
             require(meta.parts.single()==name && meta.size==item.size) { "Provider changed final name or size" }
+            if(item.size>=512L*1048576 && requestedReaders in listOf(-1,0)) profilePrefs.edit().putString(profileKey,"$activeReaders:$chunk").apply()
+            probes.add("FINAL READERS: "+activeReaders)
             fun rate(ns:Long)=String.format(java.util.Locale.US,"%.2f",item.size*1e9/ns.coerceAtLeast(1)/1048576)
             return item.parts.joinToString("/")+" | MATCH | bytes="+item.size+" | "+readers+"R | chunk="+chunk+" | pipeline="+pipeline+" | download="+rate(copyNs)+" verify="+rate(verifyNs)+" combined="+rate(copyNs+verifyNs)+" MiB/s\nNAS SHA-256: "+hash+"\nLocal SHA-256: "+localHash+"\n"+probes.joinToString("\n")
         } finally {
@@ -1391,7 +1413,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.80.1\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.80.2\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
