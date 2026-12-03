@@ -80,6 +80,9 @@ class SmbNasActivity : Activity() {
                 type = "*/*"; addCategory(Intent.CATEGORY_OPENABLE)
             }, 59)
         }
+        button("High-Speed Upload • เลือกหลายไฟล์") { uploadPicker(false) }
+        button("High-Speed Upload • เลือกทั้งโฟลเดอร์") { uploadPicker(true) }
+        button("Upload Benchmark • ตัวอย่าง 64 MiB") { uploadPicker(false,true) }
         button("เลือก Flash Drive (Full Raw)") { selectUsb() }
         button("ตรวจสอบ SHA-256 / Compact Compare") {
             if (!busy && usbSelected != null) AlertDialog.Builder(this)
@@ -133,7 +136,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.78\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.79\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -216,6 +219,15 @@ class SmbNasActivity : Activity() {
     }
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request, result, data)
+        if(request in 79..81) {
+            if(result==RESULT_OK && data!=null) {
+                val uris=mutableListOf<Uri>()
+                data.clipData?.let { clip -> for(i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri) }
+                if(uris.isEmpty()) data.data?.let { uris.add(it) }
+                if(uris.isNotEmpty()) uploadConfirm(uris.distinct(),request==80,request==81)
+            }
+            return
+        }
         if (request != 59 || result != RESULT_OK) return
         local = data?.data ?: return
         usbSelected = null
@@ -223,6 +235,191 @@ class SmbNasActivity : Activity() {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: local.toString()
     }
+
+    private data class UploadItem(val uri:Uri,val parts:List<String>,val size:Long,val modified:Long,val directory:Boolean)
+    private fun uploadPicker(tree:Boolean,benchmark:Boolean=false) {
+        if(busy) return
+        if(context==null || folder.isEmpty() || folder==rootUrl) return show("เชื่อมต่อ NAS และเลือกโฟลเดอร์ปลายทางก่อน")
+        startActivityForResult(Intent(if(tree) Intent.ACTION_OPEN_DOCUMENT_TREE else Intent.ACTION_OPEN_DOCUMENT).apply {
+            if(!tree) { type="*/*"; addCategory(Intent.CATEGORY_OPENABLE); putExtra(Intent.EXTRA_ALLOW_MULTIPLE,!benchmark) }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        },if(tree) 80 else if(benchmark) 81 else 79)
+    }
+    private fun uploadName(name:String):String {
+        require(name.isNotBlank() && name!="." && name!=".." && name.none { it in "\\/:*?\"<>|" || it.code<32 } && !name.endsWith(".") && !name.endsWith(" ")) { "Unsupported file name: "+name }
+        return name
+    }
+    private fun uploadUrl(base:String,parts:List<String>,dir:Boolean=false):String =
+        base.trimEnd('/')+"/"+parts.joinToString("/") { Uri.encode(it) }+if(dir) "/" else ""
+    private fun uploadMeta(uri:Uri,parts:List<String>?=null):UploadItem {
+        val cols=arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,android.provider.DocumentsContract.Document.COLUMN_SIZE,android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED,android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+        return contentResolver.query(uri,cols,null,null,null)?.use { c ->
+            require(c.moveToFirst()) { "Cannot read source metadata" }
+            val name=uploadName(c.getString(0))
+            val dir=c.getString(3)==android.provider.DocumentsContract.Document.MIME_TYPE_DIR
+            val size=if(dir) 0L else if(c.isNull(1)) -1L else c.getLong(1)
+            require(size>=0) { "Unknown source size: "+name }
+            UploadItem(uri,parts ?: listOf(name),size,if(c.isNull(2)) 0L else c.getLong(2),dir)
+        } ?: throw java.io.IOException("Cannot query source")
+    }
+    private fun uploadPlan(uris:List<Uri>,tree:Boolean):List<UploadItem> {
+        val out=mutableListOf<UploadItem>()
+        val seen=mutableSetOf<String>()
+        fun add(item:UploadItem) {
+            check(); require(out.size<100000 && item.parts.size<=64) { "Folder limit exceeded" }
+            require(seen.add(item.parts.joinToString("/").lowercase(java.util.Locale.ROOT))) { "Duplicate destination name" }
+            out.add(item)
+        }
+        if(!tree) uris.forEach { add(uploadMeta(it)) }
+        else {
+            val root=uris.single()
+            val rootId=android.provider.DocumentsContract.getTreeDocumentId(root)
+            val visited=mutableSetOf<String>()
+            fun walk(id:String,parent:List<String>?) {
+                check(); require(visited.add(id)) { "Repeated document ID" }
+                val uri=android.provider.DocumentsContract.buildDocumentUriUsingTree(root,id)
+                val meta=uploadMeta(uri)
+                val item=meta.copy(parts=(parent ?: emptyList())+meta.parts.single())
+                add(item)
+                if(item.directory) {
+                    val children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(root,id)
+                    val ids=contentResolver.query(children,arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID),null,null,null)?.use { c ->
+                        val list=mutableListOf<String>(); while(c.moveToNext()) { check(); list.add(c.getString(0)); require(list.size<=100000) }; list
+                    } ?: throw java.io.IOException("Cannot list folder")
+                    ids.forEach { walk(it,item.parts) }
+                }
+            }
+            walk(rootId,null)
+        }
+        return out
+    }
+    private fun uploadConfirm(uris:List<Uri>,tree:Boolean,benchmark:Boolean) {
+        val ctx=context ?: return
+        val dir=folder
+        task {
+            val items=uploadPlan(uris,tree)
+            require(items.isNotEmpty())
+            val files=items.filter{!it.directory}
+            val total=files.fold(0L){a,b->Math.addExact(a,b.size)}
+            if(benchmark) require(files.size==1 && total>=8L*1048576) { "Choose one file at least 8 MiB" }
+            runOnUiThread {
+                if(isDestroyed) return@runOnUiThread
+                val modes=arrayOf("8 Writers / 4 Readers","6 Writers / 4 Readers","Sequential / 4 Readers")
+                var mode=0
+                val dialog=AlertDialog.Builder(this).setTitle(if(benchmark) "Upload Benchmark" else "High-Speed Upload • COPY ONLY")
+                    .setSingleChoiceItems(if(benchmark) arrayOf("64 MiB sample • 1 / 4 / 6 / 8 Writers") else modes,0){_,i->mode=i}
+                    .setPositiveButton("เริ่ม"){_,_->task { uploadRun(ctx,dir,items,if(benchmark) 0 else intArrayOf(8,6,1)[mode],benchmark) }}
+                    .setNegativeButton("ยกเลิก",null).create()
+                dialog.setTitle((if(benchmark) "Benchmark" else "COPY ONLY")+" • "+files.size+" files / "+total+" bytes\n"+dir)
+                dialog.show()
+            }
+        }
+    }
+    private fun uploadRun(ctx:CIFSContext,dir:String,items:List<UploadItem>,workers:Int,benchmark:Boolean) {
+        val started=android.os.SystemClock.elapsedRealtime()
+        val lines=mutableListOf(if(benchmark) "UPLOAD BENCHMARK / SAMPLE ONLY" else "HIGH-SPEED UPLOAD / COPY ONLY","NAS: "+dir,"Source never deleted; no overwrite")
+        val props=Properties().apply {
+            setProperty("jcifs.smb.client.minVersion","SMB202");setProperty("jcifs.smb.client.maxVersion","SMB311")
+            setProperty("jcifs.smb.client.signingEnforced","true")
+            setProperty("jcifs.smb.client.snd_buf_size","65536");setProperty("jcifs.smb.client.rcv_buf_size","65536")
+            setProperty("jcifs.smb.client.responseTimeout","60000");setProperty("jcifs.smb.client.soTimeout","90000");setProperty("jcifs.smb.client.connTimeout","15000")
+        }
+        val connection=BaseContext(PropertyConfiguration(props))
+        val fast=connection.withCredentials(ctx.credentials)
+        var passed=0
+        try {
+            if(!benchmark) {
+                val total=items.fold(0L){a,b->Math.addExact(a,b.size)}
+                SmbFile(dir,fast).use { require(it.diskFreeSpace>=total) { "Insufficient NAS space" } }
+                for(item in items) {
+                    check()
+                    SmbFile(uploadUrl(dir,item.parts,item.directory),fast).use { require(!it.exists()) { "Destination exists: "+item.parts.joinToString("/") } }
+                }
+                for(item in items) {
+                    check()
+                    if(item.directory) SmbFile(uploadUrl(dir,item.parts,true),fast).use { require(!it.exists()); it.mkdir() }
+                    else {
+                        lines.add(uploadOne(fast,dir,item,if(item.size<8L*1048576) 1 else workers,false))
+                        passed++
+                    }
+                }
+            } else {
+                for(w in listOf(1,4,6,8)) { check(); lines.add(uploadOne(fast,dir,items.single(),w,true)); passed++ }
+            }
+            lines.add("PASS: "+passed+" verified "+if(benchmark) "profiles" else "files")
+        } catch(e:Exception) { lines.add("INCOMPLETE / NOT PASS: "+android.util.Log.getStackTraceString(e).take(6000)) }
+        finally { runCatching { connection.close() }; lines.add("Elapsed ms: "+(android.os.SystemClock.elapsedRealtime()-started)); saveReport(lines.joinToString("\n")) }
+    }
+    private fun uploadOne(ctx:CIFSContext,dir:String,item:UploadItem,workers:Int,sample:Boolean):String {
+        val size=if(sample) minOf(item.size,64L*1048576) else item.size
+        val parent=if(sample || item.parts.size==1) dir else uploadUrl(dir,item.parts.dropLast(1),true)
+        val path=parent.trimEnd('/')+"/upload-"+java.util.UUID.randomUUID()+".partial"
+        val md=MessageDigest.getInstance("SHA-256")
+        val started=System.nanoTime()
+        var owned=false
+        try {
+            SmbFile(path,ctx).use { temp ->
+                temp.createNewFile(); owned=true
+                val pool=java.util.concurrent.Executors.newFixedThreadPool(workers)
+                val handles=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
+                val buffers=List(workers){ByteArray(262144)}
+                val pending=arrayOfNulls<java.util.concurrent.Future<Int>>(workers)
+                var completed=0L
+                try {
+                    jcifs.smb.SmbRandomAccessFile(temp,"rw").use { it.setLength(size) }
+                    repeat(workers){handles.add(jcifs.smb.SmbRandomAccessFile(temp,"rw"))}
+                    contentResolver.openInputStream(item.uri)?.use { input ->
+                        var pos=0L; var index=0; var tick=0L
+                        while(pos<size) {
+                            check()
+                            val slot=index%workers
+                            completed+=(pending[slot]?.get() ?: 0);pending[slot]=null
+                            val b=buffers[slot]; val n=minOf(b.size.toLong(),size-pos).toInt()
+                            var got=0
+                            while(got<n) { check(); val r=input.read(b,got,n-got); require(r>0) { "Source ended early" };got+=r }
+                            md.update(b,0,n)
+                            val offset=pos
+                            pending[slot]=pool.submit(java.util.concurrent.Callable { check();val h=handles[slot];h.seek(offset);h.write(b,0,n);n })
+                            pos+=n;index++
+                            val now=android.os.SystemClock.elapsedRealtime()
+                            if(now-tick>=500){compactProgress("Upload "+workers+"W",completed,size,started);tick=now}
+                        }
+                        if(!sample) require(input.read()==-1) { "Source grew" }
+                    } ?: throw java.io.IOException("Cannot open source")
+                    pending.forEach { completed+=(it?.get() ?: 0) }
+                    require(completed==size)
+                } finally {
+                    pool.shutdown()
+                    while(!pool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) {}
+                    var error:Exception?=null
+                    handles.forEach { try{it.close()}catch(e:Exception){error=e} }
+                    error?.let { throw it }
+                }
+                val copyNs=System.nanoTime()-started
+                val hash=hex(md)
+                val verifyStart=System.nanoTime()
+                val verifyMd=MessageDigest.getInstance("SHA-256")
+                val count=parallelCompactVerify(temp,size,verifyMd)
+                val nasHash=hex(verifyMd)
+                val verifyNs=System.nanoTime()-verifyStart
+                require(count==size && temp.length()==size && hash==nasHash) { "SHA-256 mismatch" }
+                val current=uploadMeta(item.uri)
+                require(current.size==item.size && current.modified==item.modified) { "Source metadata changed" }
+                check()
+                if(!sample) SmbFile(uploadUrl(dir,item.parts),ctx).use { final ->
+                    require(!final.exists()) { "Destination exists" }
+                    temp.renameTo(final,false);owned=false
+                    require(final.exists() && final.length()==size) { "Publish not confirmed" }
+                }
+                fun rate(ns:Long)=String.format(java.util.Locale.US,"%.2f",size*1e9/ns.coerceAtLeast(1)/1048576)
+                return item.parts.joinToString("/")+" | MATCH | bytes="+size+" | "+workers+"W/4R | write="+rate(copyNs)+" verify="+rate(verifyNs)+" combined="+rate(copyNs+verifyNs)+" MiB/s\nSource SHA-256: "+hash+"\nNAS SHA-256: "+nasHash
+            }
+        } catch(e:Exception) { throw java.io.IOException("Upload incomplete: "+path,e) }
+        finally {
+            if(sample && owned) SmbFile(path,ctx).use { it.delete() }
+        }
+    }
+
     private fun selectUsb() {
         if (busy) return
         val devices = usb.deviceList.values.filter { UsbRawDevice.isSupportedMassStorage(it) }
@@ -767,7 +964,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.78\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.79\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
