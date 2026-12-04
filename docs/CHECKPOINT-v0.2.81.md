@@ -1,0 +1,2 @@
+# Copy safety preview checkpoint
+Source a9c529f703b54d37c56acdd2884e592831ced377. User report 2026-12-04 19:00:21 +0700: planned 235 files, 33 directories, 912097457 bytes. Visible files MATCH, nested Thai paths, small-file sequential 1W/8R slow. Report truncated; final PASS and elapsed unknown. No deletion authorized. v0.2.81.1 batches up to four consecutive files below 8 MiB, 1W/1R each, drains batch before large files. Large uploadOne and download engine unchanged. Device regression tests pending.

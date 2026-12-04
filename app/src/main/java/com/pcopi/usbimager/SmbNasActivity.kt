@@ -141,7 +141,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.81\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.81.1\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -596,15 +596,46 @@ class SmbNasActivity : Activity() {
                     check()
                     SmbFile(uploadUrl(dir,item.parts,item.directory),fast).use { require(!it.exists()) { "Destination exists: "+item.parts.joinToString("/") } }
                 }
-                for(item in items) {
+                for(item in items.filter{it.directory}) {
                     check()
-                    if(item.directory) SmbFile(uploadUrl(dir,item.parts,true),fast).use { require(!it.exists()); it.mkdir() }
-                    else {
-                        lines.add("BEFORE "+uploadEnvironment())
-                        lines.add(uploadOne(fast,dir,item,if(item.size<8L*1048576) 1 else workers,false,dynamic=dynamic && item.size>=8L*1048576,grow=growUpload,controlled=true,adaptive=adaptiveUpload && item.size>=512L*1048576,orderedMiB=if(item.size>=8L*1048576) orderedMiB else 0,verifyReaders=verifyReaders))
-                        lines.add("AFTER "+uploadEnvironment())
-                        passed++;verifiedBytes=Math.addExact(verifiedBytes,item.size)
+                    SmbFile(uploadUrl(dir,item.parts,true),fast).use { require(!it.exists()); it.mkdir() }
+                }
+                val files=items.filter{!it.directory}
+                val smallPool=java.util.concurrent.Executors.newFixedThreadPool(4)
+                try {
+                    var index=0
+                    while(index<files.size) {
+                        check()
+                        val item=files[index]
+                        if(item.size<8L*1048576) {
+                            val batch=files.drop(index).take(4).takeWhile{it.size<8L*1048576}
+                            lines.add("SMALL FILE BATCH: "+batch.size+" files; 1W/1R per file")
+                            val futures=batch.map { entry -> smallPool.submit(java.util.concurrent.Callable {
+                                check()
+                                uploadOne(fast,dir,entry,1,false,controlled=true,verifyReaders=1)
+                            }) }
+                            var failure:Exception?=null
+                            for((i,future) in futures.withIndex()) {
+                                try {
+                                    lines.add(future.get());passed++;verifiedBytes=Math.addExact(verifiedBytes,batch[i].size)
+                                } catch(e:Exception) {
+                                    lines.add("SMALL FILE FAILED: "+batch[i].parts.joinToString("/")+" "+e.message)
+                                    if(failure==null) failure=e
+                                }
+                            }
+                            failure?.let { throw it }
+                            index+=batch.size
+                        } else {
+                            lines.add("LARGE FILE / ORIGINAL ENGINE")
+                            lines.add("BEFORE "+uploadEnvironment())
+                            lines.add(uploadOne(fast,dir,item,workers,false,dynamic=dynamic,grow=growUpload,controlled=true,adaptive=adaptiveUpload && item.size>=512L*1048576,orderedMiB=orderedMiB,verifyReaders=verifyReaders))
+                            lines.add("AFTER "+uploadEnvironment())
+                            passed++;verifiedBytes=Math.addExact(verifiedBytes,item.size);index++
+                        }
                     }
+                } finally {
+                    smallPool.shutdown()
+                    while(!smallPool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) {}
                 }
                 check()
                 require(passed==items.count{!it.directory} && verifiedBytes==total)
@@ -1459,7 +1490,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.81\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.81.1\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
