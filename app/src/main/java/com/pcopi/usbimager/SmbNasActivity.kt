@@ -141,7 +141,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.80.2\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.80.3\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -363,6 +363,7 @@ class SmbNasActivity : Activity() {
             val probes=mutableListOf<String>()
             var activeReaders=readers
             var slow=0;var segmentBytes=0L;var segmentStart=0L
+            var good=0;var retryUsed=false;var trialStart=0L;var trialTime=0L;var trialBase=0.0;var trialPrevious=0;var changes=0
             SmbFile(item.url,ctx).use { file ->
                 require(file.length()==item.size && file.lastModified()==item.modified) { "NAS source changed" }
                 if(requestedReaders==0 && item.size>=512L*1048576) {
@@ -379,6 +380,7 @@ class SmbNasActivity : Activity() {
                     }
                 }
                 activeReaders=readers
+                if(requestedReaders==-1) readers=16
                 val pool=java.util.concurrent.Executors.newFixedThreadPool(readers)
                 val handles=mutableListOf<jcifs.smb.SmbRandomAccessFile>()
                 val buffers=List(readers*(if(pipeline) 2 else 1)){ByteArray(chunk)}
@@ -415,9 +417,23 @@ class SmbNasActivity : Activity() {
                                 if(probes.size<2048) probes.add("DOWNLOAD SEGMENT "+pos+" bytes: "+String.format(java.util.Locale.US,"%.2f",speed)+" MiB/s; "+activeReaders+"R")
                                 if(delta>=64L*1048576) {
                                     slow=if(speed<20.0) slow+1 else 0
-                                    if(requestedReaders==-1 && slow>=2 && activeReaders>8) {
-                                        activeReaders=if(activeReaders>12) 12 else 8;slow=0
-                                        probes.add("SMART FALLBACK "+activeReaders+"R at "+pos)
+                                    if(requestedReaders==-1) {
+                                        good=if(speed>=30.0) good+1 else 0
+                                        if(slow>=2 && activeReaders>8) {
+                                            activeReaders=if(activeReaders>12) 12 else 8;slow=0;good=0;changes++
+                                            trialPrevious=0
+                                            probes.add("SMART FALLBACK "+activeReaders+"R at "+pos)
+                                        } else if(trialPrevious!=0 && pos-trialStart>=256L*1048576) {
+                                            val trialRate=(pos-trialStart)*1e9/(now-trialTime).coerceAtLeast(1)/1048576
+                                            if(trialRate<trialBase*1.05) activeReaders=trialPrevious
+                                            probes.add("RECOVERY RESULT "+String.format(java.util.Locale.US,"%.2f",trialRate)+" MiB/s; selected "+activeReaders+"R")
+                                            trialPrevious=0;good=0;slow=0;changes++
+                                        } else if(trialPrevious==0 && !retryUsed && activeReaders<16 && good>=4 && item.size-pos>=512L*1048576) {
+                                            retryUsed=true;trialPrevious=activeReaders;trialBase=speed
+                                            activeReaders=if(activeReaders==8) 12 else 16
+                                            trialStart=pos;trialTime=now;good=0;slow=0;changes++
+                                            probes.add("SMART RECOVERY TRIAL "+activeReaders+"R at "+pos)
+                                        }
                                     }
                                 }
                                 segmentBytes=pos;segmentStart=now
@@ -445,12 +461,14 @@ class SmbNasActivity : Activity() {
             val localHash=hex(localMd);val verifyNs=System.nanoTime()-verifyStart
             require(count==item.size && hash==localHash) { "SHA-256 mismatch" }
             check()
+            SmbFile(item.url,ctx).use { source -> require(source.length()==item.size && source.lastModified()==item.modified) { "NAS source changed before publish" } }
             require(!downloadChildren(tree,parent).containsKey(name.lowercase(java.util.Locale.ROOT))) { "Destination exists" }
             val final=android.provider.DocumentsContract.renameDocument(contentResolver,tmp,name) ?: error("Cannot publish")
             published=true
             val meta=uploadMeta(final)
             require(meta.parts.single()==name && meta.size==item.size) { "Provider changed final name or size" }
-            if(item.size>=512L*1048576 && requestedReaders in listOf(-1,0)) profilePrefs.edit().putString(profileKey,"$activeReaders:$chunk").apply()
+            if(item.size>=512L*1048576 && requestedReaders in listOf(-1,0) && changes==0 && item.size*1e9/copyNs.coerceAtLeast(1)/1048576>=30.0) profilePrefs.edit().putString(profileKey,"$activeReaders:$chunk").apply()
+            probes.add("SMART CHANGES: "+changes+"; recovery trial="+retryUsed)
             probes.add("FINAL READERS: "+activeReaders)
             fun rate(ns:Long)=String.format(java.util.Locale.US,"%.2f",item.size*1e9/ns.coerceAtLeast(1)/1048576)
             return item.parts.joinToString("/")+" | MATCH | bytes="+item.size+" | "+readers+"R | chunk="+chunk+" | pipeline="+pipeline+" | download="+rate(copyNs)+" verify="+rate(verifyNs)+" combined="+rate(copyNs+verifyNs)+" MiB/s\nNAS SHA-256: "+hash+"\nLocal SHA-256: "+localHash+"\n"+probes.joinToString("\n")
@@ -1413,7 +1431,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.80.2\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.80.3\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
