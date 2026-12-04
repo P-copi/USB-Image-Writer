@@ -141,7 +141,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.81.1\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.81.2\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -508,7 +508,10 @@ class SmbNasActivity : Activity() {
         return name
     }
     private fun uploadUrl(base:String,parts:List<String>,dir:Boolean=false):String =
-        base.trimEnd('/')+"/"+parts.joinToString("/") { Uri.encode(it) }+if(dir) "/" else ""
+        base.trimEnd('/')+"/"+parts.joinToString("/") {
+            require('#' !in it && '%' !in it) { "Unsupported SMB path character (# or %): "+it }
+            uploadName(it)
+        }+if(dir) "/" else ""
     private fun uploadMeta(uri:Uri,parts:List<String>?=null):UploadItem {
         val cols=arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,android.provider.DocumentsContract.Document.COLUMN_SIZE,android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED,android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
         return contentResolver.query(uri,cols,null,null,null)?.use { c ->
@@ -643,6 +646,10 @@ class SmbNasActivity : Activity() {
                     check()
                     val meta=uploadMeta(item.uri)
                     require(meta.parts.last()==item.parts.last() && meta.directory==item.directory && meta.size==item.size && (item.directory || meta.modified==item.modified)) { "Source manifest changed: "+item.parts.joinToString("/") }
+                    val parentUrl=if(item.parts.size==1) dir else uploadUrl(dir,item.parts.dropLast(1),true)
+                    SmbFile(parentUrl,fast).use { parent ->
+                        require(parent.list().any { it.trimEnd('/')==item.parts.last() }) { "Actual NAS name mismatch: "+item.parts.joinToString("/") }
+                    }
                     SmbFile(uploadUrl(dir,item.parts,item.directory),fast).use { dest -> require(dest.exists() && dest.isDirectory==item.directory && (item.directory || dest.length()==item.size)) { "Destination manifest mismatch: "+item.parts.joinToString("/") } }
                 }
                 lines.add("MANIFEST METADATA PASS; per-file SHA-256 verified during copy; no deletion authorized")
@@ -1490,7 +1497,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.81.1\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.81.2\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
