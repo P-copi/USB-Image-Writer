@@ -141,7 +141,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.81.2\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.81.3\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -332,19 +332,51 @@ class SmbNasActivity : Activity() {
         try {
             val existing=downloadChildren(tree,root)
             plan.filter{it.parts.size==1}.forEach { require(!existing.containsKey(it.parts.last().lowercase(java.util.Locale.ROOT))) { "Destination exists: "+it.parts.last() } }
-            for(item in plan) {
+            for(item in plan.filter{it.directory}) {
                 check()
                 val parent=dirs[item.parts.dropLast(1)] ?: error("Missing destination parent")
                 val name=item.parts.last()
                 require(!downloadChildren(tree,parent).containsKey(name.lowercase(java.util.Locale.ROOT))) { "Destination exists: "+name }
-                if(item.directory) {
-                    val uri=android.provider.DocumentsContract.createDocument(contentResolver,parent,android.provider.DocumentsContract.Document.MIME_TYPE_DIR,name) ?: error("Cannot create directory")
-                    require(uploadMeta(uri).parts.single()==name) { "Directory name changed by provider" }
-                    dirs[item.parts]=uri
-                } else {
-                    lines.add(downloadOne(ctx,tree,parent,item,if(item.size<8L*1048576) 1 else readers,chunk,pipeline && item.size>=8L*1048576))
-                    verified++;verifiedBytes=Math.addExact(verifiedBytes,item.size)
+                val uri=android.provider.DocumentsContract.createDocument(contentResolver,parent,android.provider.DocumentsContract.Document.MIME_TYPE_DIR,name) ?: error("Cannot create directory")
+                require(uploadMeta(uri).parts.single()==name) { "Directory name changed by provider" }
+                dirs[item.parts]=uri
+            }
+            val files=plan.filter{!it.directory}
+            val smallPool=java.util.concurrent.Executors.newFixedThreadPool(4)
+            try {
+                var index=0
+                while(index<files.size) {
+                    check()
+                    val item=files[index]
+                    if(item.size<8L*1048576) {
+                        val batch=files.subList(index,minOf(index+4,files.size)).takeWhile{it.size<8L*1048576}
+                        lines.add("SMALL DOWNLOAD BATCH: "+batch.size+" files; 1R per file")
+                        val futures=batch.map { entry -> smallPool.submit(java.util.concurrent.Callable {
+                            check()
+                            val parent=dirs[entry.parts.dropLast(1)] ?: error("Missing destination parent")
+                            downloadOne(ctx,tree,parent,entry,1,1048576,false)
+                        }) }
+                        var failure:Exception?=null
+                        for((i,future) in futures.withIndex()) {
+                            try {
+                                lines.add(future.get());verified++;verifiedBytes=Math.addExact(verifiedBytes,batch[i].size)
+                            } catch(e:Exception) {
+                                lines.add("SMALL DOWNLOAD FAILED: "+batch[i].parts.joinToString("/")+" "+e.message)
+                                if(failure==null) failure=e
+                            }
+                        }
+                        failure?.let { throw it }
+                        index+=batch.size
+                    } else {
+                        lines.add("LARGE FILE / ORIGINAL DOWNLOAD ENGINE")
+                        val parent=dirs[item.parts.dropLast(1)] ?: error("Missing destination parent")
+                        lines.add(downloadOne(ctx,tree,parent,item,readers,chunk,pipeline))
+                        verified++;verifiedBytes=Math.addExact(verifiedBytes,item.size);index++
+                    }
                 }
+            } finally {
+                smallPool.shutdown()
+                while(!smallPool.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) {}
             }
             check()
             require(verified==plan.count{!it.directory} && verifiedBytes==plan.fold(0L){a,b->Math.addExact(a,b.size)})
@@ -1497,7 +1529,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.81.2\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.81.3\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()

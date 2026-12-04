@@ -1,0 +1,3 @@
+# Multi-file upload tested baseline
+Source 62d0de45fab0784e98df2b5808df6cff1ae4031d, Actions 47333184895.
+2026-12-04: 3 files 3582763 bytes PASS, elapsed 1389 ms. Then 235 files 912097457 bytes PASS, manifest metadata PASS, elapsed 117982 ms, aggregate 7.37 MiB/s. User visually confirmed Thai names correct in every folder. Prior plan 33 directories. No source deletion. Large-file regression, download batch, empty folders, collision and cancellation still pending. Preserve source and independently save signed APK.

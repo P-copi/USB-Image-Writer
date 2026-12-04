@@ -11,8 +11,8 @@ android {
         applicationId = "com.pcopi.usbimager"
         minSdk = 26
         targetSdk = 35
-        versionCode = 107
-        versionName = "0.2.81.2-preview"
+        versionCode = 108
+        versionName = "0.2.81.3-preview"
     }
 
 
