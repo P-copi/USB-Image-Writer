@@ -141,7 +141,7 @@ class SmbNasActivity : Activity() {
     private fun show(s: String) = runOnUiThread { if (!isDestroyed) report.text = s }
     private fun saveReport(s: String) {
         val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z",java.util.Locale.US).format(java.util.Date())
-        val body = "USB Image Writer v0.2.80.3\n$stamp\n" + s
+        val body = "USB Image Writer v0.2.81\n$stamp\n" + s
         val dir = java.io.File(filesDir,"smb_reports")
         val saved = runCatching {
             require(dir.exists() || dir.mkdirs())
@@ -327,9 +327,11 @@ class SmbNasActivity : Activity() {
         val root=android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,android.provider.DocumentsContract.getTreeDocumentId(tree))
         val dirs=mutableMapOf<List<String>,Uri>(emptyList<String>() to root)
         val lines=mutableListOf("HIGH-SPEED DOWNLOAD / COPY ONLY","NAS source never deleted; no overwrite","BEFORE "+uploadEnvironment())
-        val existing=downloadChildren(tree,root)
-        plan.filter{it.parts.size==1}.forEach { require(!existing.containsKey(it.parts.last().lowercase(java.util.Locale.ROOT))) { "Destination exists: "+it.parts.last() } }
+        var verified=0;var verifiedBytes=0L
+        lines.add("PLAN files="+plan.count{!it.directory}+" directories="+plan.count{it.directory}+" bytes="+plan.fold(0L){a,b->Math.addExact(a,b.size)})
         try {
+            val existing=downloadChildren(tree,root)
+            plan.filter{it.parts.size==1}.forEach { require(!existing.containsKey(it.parts.last().lowercase(java.util.Locale.ROOT))) { "Destination exists: "+it.parts.last() } }
             for(item in plan) {
                 check()
                 val parent=dirs[item.parts.dropLast(1)] ?: error("Missing destination parent")
@@ -339,12 +341,27 @@ class SmbNasActivity : Activity() {
                     val uri=android.provider.DocumentsContract.createDocument(contentResolver,parent,android.provider.DocumentsContract.Document.MIME_TYPE_DIR,name) ?: error("Cannot create directory")
                     require(uploadMeta(uri).parts.single()==name) { "Directory name changed by provider" }
                     dirs[item.parts]=uri
-                } else lines.add(downloadOne(ctx,tree,parent,item,if(item.size<8L*1048576) 1 else readers,chunk,pipeline && item.size>=8L*1048576))
+                } else {
+                    lines.add(downloadOne(ctx,tree,parent,item,if(item.size<8L*1048576) 1 else readers,chunk,pipeline && item.size>=8L*1048576))
+                    verified++;verifiedBytes=Math.addExact(verifiedBytes,item.size)
+                }
             }
-            lines.add("AFTER "+uploadEnvironment());lines.add("PASS: "+plan.count{!it.directory}+" verified files")
+            check()
+            require(verified==plan.count{!it.directory} && verifiedBytes==plan.fold(0L){a,b->Math.addExact(a,b.size)})
+            for(item in plan) {
+                check()
+                val parent=dirs[item.parts.dropLast(1)] ?: error("Missing destination parent")
+                val uri=downloadChildren(tree,parent)[item.parts.last().lowercase(java.util.Locale.ROOT)] ?: error("Missing destination: "+item.parts.joinToString("/"))
+                val meta=uploadMeta(uri)
+                require(meta.parts.single()==item.parts.last() && meta.directory==item.directory && meta.size==item.size) { "Destination manifest mismatch: "+item.parts.joinToString("/") }
+                SmbFile(item.url,ctx).use { source -> require(source.exists() && source.isDirectory==item.directory && (item.directory || (source.length()==item.size && source.lastModified()==item.modified))) { "Source manifest changed: "+item.parts.joinToString("/") } }
+            }
+            lines.add("MANIFEST METADATA PASS; per-file SHA-256 verified during copy; no deletion authorized")
+            lines.add("AFTER "+uploadEnvironment());lines.add("PASS: "+verified+" verified files")
         } catch(e:Exception) {
             lines.add("INCOMPLETE / NOT PASS: "+e.message);lines.add("Previously published files and created directories retained; NAS unchanged")
         }
+        lines.add("VERIFIED files="+verified+" bytes="+verifiedBytes)
         lines.add("Elapsed ms: "+(android.os.SystemClock.elapsedRealtime()-started));saveReport(lines.joinToString("\n"))
     }
     private fun downloadOne(ctx:CIFSContext,tree:Uri,parent:Uri,item:DownloadItem,requestedReaders:Int,requestedChunk:Int,pipeline:Boolean):String {
@@ -569,9 +586,10 @@ class SmbNasActivity : Activity() {
         }
         val connection=BaseContext(PropertyConfiguration(props))
         val fast=connection.withCredentials(ctx.credentials)
-        var passed=0
+        var passed=0;var verifiedBytes=0L
         try {
             if(!benchmark) {
+                lines.add("PLAN files="+items.count{!it.directory}+" directories="+items.count{it.directory}+" bytes="+items.fold(0L){a,b->Math.addExact(a,b.size)})
                 val total=items.fold(0L){a,b->Math.addExact(a,b.size)}
                 SmbFile(dir,fast).use { require(it.diskFreeSpace>=total) { "Insufficient NAS space" } }
                 for(item in items) {
@@ -585,9 +603,19 @@ class SmbNasActivity : Activity() {
                         lines.add("BEFORE "+uploadEnvironment())
                         lines.add(uploadOne(fast,dir,item,if(item.size<8L*1048576) 1 else workers,false,dynamic=dynamic && item.size>=8L*1048576,grow=growUpload,controlled=true,adaptive=adaptiveUpload && item.size>=512L*1048576,orderedMiB=if(item.size>=8L*1048576) orderedMiB else 0,verifyReaders=verifyReaders))
                         lines.add("AFTER "+uploadEnvironment())
-                        passed++
+                        passed++;verifiedBytes=Math.addExact(verifiedBytes,item.size)
                     }
                 }
+                check()
+                require(passed==items.count{!it.directory} && verifiedBytes==total)
+                for(item in items) {
+                    check()
+                    val meta=uploadMeta(item.uri)
+                    require(meta.parts.last()==item.parts.last() && meta.directory==item.directory && meta.size==item.size && (item.directory || meta.modified==item.modified)) { "Source manifest changed: "+item.parts.joinToString("/") }
+                    SmbFile(uploadUrl(dir,item.parts,item.directory),fast).use { dest -> require(dest.exists() && dest.isDirectory==item.directory && (item.directory || dest.length()==item.size)) { "Destination manifest mismatch: "+item.parts.joinToString("/") } }
+                }
+                lines.add("MANIFEST METADATA PASS; per-file SHA-256 verified during copy; no deletion authorized")
+                lines.add("VERIFIED files="+passed+" bytes="+verifiedBytes)
             } else if(controlled) {
                 val item=items.single()
                 val bytes=1024L*1048576
@@ -1431,7 +1459,7 @@ class SmbNasActivity : Activity() {
                     require(verified.first==plan.bytes && verified.second==sourceHash && temp.length()==plan.bytes) { "SHA-256 or size mismatch" }
                     require(!final.exists()) { "Destination exists; no overwrite" }
                     require(readIdentity(d).config==identity.config) { "Config changed during backup" }
-                    val details="USB Image Writer v0.2.80.3\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
+                    val details="USB Image Writer v0.2.81\n"+java.util.Date()+"\n"+identity.summary+"\nIMG: "+name+"\nBytes: "+plan.bytes+"\nUSB SHA-256: "+sourceHash+"\nNAS SHA-256: "+verified.second+"\nTrailing bytes omitted: "+(plan.capacity-plan.bytes)+"\n"+timings+"\nSENSITIVE CONFIG — PRIVATE\n\n"+identity.config
                     val bytes=details.toByteArray(Charsets.UTF_8)
                     SmbFile(base+"report-"+java.util.UUID.randomUUID()+".partial",ctx).use { reportTemp ->
                         reportTemp.createNewFile()
