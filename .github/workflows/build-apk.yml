@@ -3,7 +3,7 @@ name: Build BYD Phone Space Stable-Signed APK
 on:
   workflow_dispatch:
   push:
-    branches: [ "feature/byd-phone-space-v0.1" ]
+    branches: [ "feature/byd-direct-transfer-v0.7.5" ]
 
 permissions:
   contents: read
@@ -36,6 +36,14 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+
+      - name: Test Direct Transfer protocol
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/byd-protocol-test
+          javac -encoding UTF-8 -d /tmp/byd-protocol-test app/src/main/java/com/pcopi/bydphonespace/DirectTransferProtocol.java scripts/tests/DirectTransferProtocolTest.java
+          java -cp /tmp/byd-protocol-test com.pcopi.bydphonespace.DirectTransferProtocolTest
 
       # The update key is stored ONLY in encrypted repository secrets, not git or cache.
       - name: Restore stable signing key
@@ -87,6 +95,9 @@ jobs:
           COMPANION="navcompanion/build/outputs/apk/debug/navcompanion-debug.apk"
           test -s "$APK"
           test -s "$COMPANION"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > /tmp/byd-package.txt
+          sed -n '1p' /tmp/byd-package.txt
+          grep -F "name='com.pcopi.bydphonespace' versionCode='29' versionName='0.7.5'" /tmp/byd-package.txt
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify \
             --min-sdk-version 26 --verbose --print-certs "$APK" | tee /tmp/byd-sign-verify.log
           EXPECTED="2859cc6d8afc6b3e864565ba1d7249473fea55527cf22fa7f25559f3004cda6f"
@@ -104,8 +115,7 @@ jobs:
       - name: Upload stable-signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: BYDPhoneSpace-V0.7.4-GpackInputBridge-and-NavCompanion-V0.1.6
-          path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            navcompanion/build/outputs/apk/debug/navcompanion-debug.apk
+          name: BYDPhoneSpace-V0.7.5-DirectTransfer-Signed-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
           retention-days: 30
