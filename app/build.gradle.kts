@@ -17,8 +17,8 @@ android {
         applicationId = "com.pcopi.bydphonespace"
         minSdk = 26
         targetSdk = 35
-        versionCode = 34
-        versionName = "0.7.10"
+        versionCode = 35
+        versionName = "0.7.11"
     }
 
     signingConfigs {

@@ -14,7 +14,12 @@ import java.util.concurrent.*;
 
 /** A recyclable, asynchronous gallery. No source image is modified. */
 final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
-    interface Open {void open(int position);}
+    interface Cover {DirectTransferStorage.Node resolve(DirectTransferStorage.Node folder);}
+    interface Manage {void open(DirectTransferStorage.Node node);}
+    interface Name {String label(DirectTransferStorage.Node node);}
+    private final Cover customCover;
+    private final Manage manage;
+    private final Name labeler;
     private final Context context;
     private final DirectTransferStorage storage;
     private final List<DirectTransferStorage.Node> nodes;
@@ -25,7 +30,12 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
 
     DirectTransferGallery(Context c,DirectTransferStorage storage,List<DirectTransferStorage.Node> nodes,
                           ExecutorService executor,LruCache<String,Bitmap> cache,int height){
+        this(c,storage,nodes,executor,cache,height,null,null,null);
+    }
+    DirectTransferGallery(Context c,DirectTransferStorage storage,List<DirectTransferStorage.Node> nodes,
+                          ExecutorService executor,LruCache<String,Bitmap> cache,int height,Cover cover,Manage menu,Name names){
         this.context=c;this.storage=storage;this.nodes=nodes;thumbnails=executor;this.cache=cache;tileHeight=height;
+        customCover=cover;manage=menu;labeler=names;
     }
     static int dp(Context c,int n){return (int)(n*c.getResources().getDisplayMetrics().density+.5f);}
     static GradientDrawable rounded(int color,float radius){
@@ -43,7 +53,7 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
     @Override public Object getItem(int position){return nodes.get(position);}
     @Override public long getItemId(int position){return position;}
     private static final class Holder{
-        ImageView image; TextView icon,name,details;Future<?> future;String key;
+        ImageView image; TextView icon,name,details,menu;Future<?> future;String key;
     }
     private TextView text(int size,int color){
         TextView t=new TextView(context);t.setTextSize(size);t.setTextColor(color);t.setGravity(Gravity.CENTER_VERTICAL);return t;
@@ -59,15 +69,23 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
             ImageView image=new ImageView(context);image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             photo.addView(image,new FrameLayout.LayoutParams(-1,-1));
             TextView icon=text(36,0xff9bcde9);icon.setGravity(Gravity.CENTER);icon.setTypeface(Typeface.DEFAULT_BOLD);
-            photo.addView(icon,new FrameLayout.LayoutParams(-1,-1));tile.addView(photo,new LinearLayout.LayoutParams(-1,dp(context,tileHeight)));
+            photo.addView(icon,new FrameLayout.LayoutParams(-1,-1));
+            TextView menu=text(24,0xffffffff);menu.setText("⋯");menu.setTypeface(Typeface.DEFAULT_BOLD);menu.setGravity(Gravity.CENTER);
+            menu.setBackground(rounded(0xdd07101b,dp(context,10)));menu.setContentDescription("จัดการไฟล์หรือโฟลเดอร์");
+            FrameLayout.LayoutParams menuParams=new FrameLayout.LayoutParams(dp(context,44),dp(context,44),Gravity.TOP|Gravity.RIGHT);
+            menuParams.setMargins(0,dp(context,3),dp(context,3),0);
+            menu.setFocusable(false);photo.addView(menu,menuParams);tile.addView(photo,new LinearLayout.LayoutParams(-1,dp(context,tileHeight)));
             TextView name=text(14,0xfff2f7fc);name.setMaxLines(2);name.setEllipsize(TextUtils.TruncateAt.END);name.setPadding(dp(context,3),dp(context,5),dp(context,3),0);
             tile.addView(name,new LinearLayout.LayoutParams(-1,dp(context,46)));
             TextView details=text(12,0xffb5c8dc);details.setSingleLine(true);details.setPadding(dp(context,3),0,dp(context,3),0);
             tile.addView(details,new LinearLayout.LayoutParams(-1,dp(context,23)));
-            h=new Holder();h.image=image;h.icon=icon;h.name=name;h.details=details;tile.setTag(h);convert=tile;
+            h=new Holder();h.image=image;h.icon=icon;h.name=name;h.details=details;h.menu=menu;tile.setTag(h);convert=tile;
         }else h=(Holder)convert.getTag();
         if(h.future!=null)h.future.cancel(true);
-        DirectTransferStorage.Node node=nodes.get(position);h.name.setText(node.name);
+        DirectTransferStorage.Node node=nodes.get(position);h.name.setText(labeler==null?node.name:labeler.label(node));
+        h.menu.setVisibility(manage==null?View.GONE:View.VISIBLE);
+        h.menu.setOnClickListener(manage==null?null:v->manage.open(node));
+        h.image.setScaleType(node.dir?ImageView.ScaleType.FIT_CENTER:ImageView.ScaleType.CENTER_CROP);
         h.details.setText(node.dir?"โฟลเดอร์":(node.isApk()?"APK  •  ":"")+(node.size<0?"ไม่ทราบขนาด":String.format(Locale.ROOT,"%.2f MB",node.size/1048576.0)));
         h.image.setImageDrawable(null);h.icon.setVisibility(View.VISIBLE);
         h.icon.setTextSize(36);h.icon.setGravity(Gravity.CENTER);h.icon.setPadding(0,0,0,0);
@@ -87,6 +105,9 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
                             else if(child.isImage()){pictures++;if(cover==null)cover=child;}
                             else files++;
                         }
+                        DirectTransferStorage.Node chosen=customCover==null?null:customCover.resolve(node);
+                        if(chosen!=null)cover=chosen;
+                        final boolean hasChosen=chosen!=null;
                         String details=folders+" โฟลเดอร์ • "+pictures+" รูป"+(files==0?"":" • "+files+" ไฟล์");
                         if(closed||Thread.currentThread().isInterrupted())return;
                         target.image.post(()->{if(!closed&&key.equals(target.key))target.details.setText(details);});
@@ -102,7 +123,7 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
                                 if(closed||!key.equals(target.key))return;
                                 target.image.setImageBitmap(result);
                                 // Keep a folder marker visible so cover tiles don't look like photos.
-                                target.icon.setText("📁");target.icon.setTextSize(22);
+                                target.icon.setText(hasChosen?"📁 ปก":"📁");target.icon.setTextSize(hasChosen?15:22);
                                 target.icon.setGravity(Gravity.TOP|Gravity.LEFT);
                                 target.icon.setPadding(dp(context,6),dp(context,3),0,0);
                             });

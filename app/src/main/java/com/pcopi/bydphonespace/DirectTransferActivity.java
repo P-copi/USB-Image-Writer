@@ -37,7 +37,11 @@ public final class DirectTransferActivity extends Activity {
     private DirectTransferStorage.Node galleryFolder;
     private List<DirectTransferStorage.Node> galleryParents=new ArrayList<>(),galleryNodes=new ArrayList<>();
     private int galleryPosition;
-    private boolean inGallery,inViewer,inFolderPicker;
+    private boolean inGallery,inViewer,inFolderPicker,inCoverPicker;
+    private DirectTransferCoverIndex coverIndex;
+    private DirectTransferStorage.Node coverOwner;
+    private List<DirectTransferStorage.Node> coverCandidates=new ArrayList<>();
+    private static final String COVER_PREFS="byd_folder_covers_v1";
     private Uri sourceTree;
     private boolean sharedPicker;
     private File sharedScope;
@@ -80,6 +84,7 @@ public final class DirectTransferActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
         storage=new DirectTransferStorage(this);
+        coverIndex=new DirectTransferCoverIndex(getSharedPreferences(COVER_PREFS,MODE_PRIVATE).getAll());
         String saved=getPreferences(0).getString("destination",null);
         if(saved!=null)destination=Uri.parse(saved);
         destinationKind=getPreferences(0).getString("destination_kind",destination==null?"app":"folder");
@@ -148,7 +153,7 @@ public final class DirectTransferActivity extends Activity {
         inViewer=false;
     }
     private void clearScreens(){
-        closeGallery();closeViewer();inGallery=false;inFolderPicker=false;
+        closeGallery();closeViewer();inGallery=false;inFolderPicker=false;inCoverPicker=false;
         actions.clear();status=null;progress=null;
     }
     private void applyInsets(View view,int left,int top,int right,int bottom){
@@ -171,7 +176,7 @@ public final class DirectTransferActivity extends Activity {
     }
     private void home(){
         layout();atHome=true;title("ส่งไฟล์ผ่าน Wi-Fi");
-        body.addView(label("BYD Phone Space V0.7.10 • เลือกจาก Download โดยตรง",14,CYAN));
+        body.addView(label("BYD Phone Space V0.7.11 • ปกโฟลเดอร์และจัดการไฟล์",14,CYAN));
         body.addView(label("เปิด Hotspot ที่มือถือ แล้วเชื่อม Wi-Fi จากจอรถ ใช้แอปเดียวกันทั้งสองเครื่อง ควรจอดรถก่อนใช้งาน",16,MUTED));
         primary("ส่งจากมือถือ",()->showMode(false),false);
         primary("รับที่จอรถ",()->showMode(true),false);
@@ -844,7 +849,8 @@ public final class DirectTransferActivity extends Activity {
         throw new IOException("ค้นหามือถือไม่สำเร็จ • ให้มือถือกดพร้อมส่งและตรวจ Hotspot\n"+last);
     }
     private interface Job{String go()throws Exception;}
-    private void runJob(Job job){
+    private void runJob(Job job){runJob(job,null);}
+    private void runJob(Job job,Runnable after){
         if(busy)return;
         busy=true;cancelled=false;accepted=false;transferred=0;total=0;updateAt=0;good=skipped=folders=0;current="";
         for(Button b:actions)b.setEnabled(false);
@@ -866,6 +872,7 @@ public final class DirectTransferActivity extends Activity {
                 if(inFolderPicker)refreshFolderChecks();
                 if(progress!=null)progress.setIndeterminate(false);
                 report(result);
+                if(after!=null)after.run();
             });
         });
     }
@@ -1081,7 +1088,7 @@ public final class DirectTransferActivity extends Activity {
         int pictures=0,apks=0,dirs=0,other=0;
         for(DirectTransferStorage.Node n:nodes){if(n.dir)dirs++;else if(n.isImage())pictures++;else if(n.isApk())apks++;else other++;}
         return pictures+" รูป • "+dirs+" โฟลเดอร์ • "+apks+" APK"+(other==0?"":" • "+other+" ไฟล์อื่น")
-            +(nodes.isEmpty()?"":"  |  กดค้างเพื่อจัดการ");
+            +(nodes.isEmpty()?"":"  |  แตะ ⋯ หรือกดค้างเพื่อจัดการ");
     }
     private void galleryShell(){
         clearScreens();inGallery=true;atHome=false;
@@ -1119,7 +1126,8 @@ public final class DirectTransferActivity extends Activity {
         if(!inGallery||galleryGrid==null)return;
         if(galleryAdapter!=null)galleryAdapter.close();
         final int width=getResources().getConfiguration().screenWidthDp;
-        galleryAdapter=new DirectTransferGallery(this,storage,galleryNodes,thumbnailWorker,thumbnailCache,width>=800?148:width>=600?132:117);
+        galleryAdapter=new DirectTransferGallery(this,storage,galleryNodes,thumbnailWorker,thumbnailCache,width>=800?148:width>=600?132:117,
+            this::customCoverFor,node->{if(!busy&&inGallery){galleryPosition=galleryGrid.getFirstVisiblePosition();showItem(node);}},null);
         galleryGrid.setAdapter(galleryAdapter);
         galleryGrid.setOnItemClickListener((parent,view,pos,id)->{
             if(busy||pos<0||pos>=galleryNodes.size())return;
@@ -1211,7 +1219,10 @@ public final class DirectTransferActivity extends Activity {
         galleryShell();bindGallery();
     }
     private void refreshGallery(){
-        if(galleryFolder!=null)showExplorer(galleryFolder,galleryParents);
+        if(galleryFolder!=null){
+            int position=inGallery&&galleryGrid!=null?galleryGrid.getFirstVisiblePosition():galleryPosition;
+            showExplorer(galleryFolder,galleryParents);galleryPosition=position;
+        }
     }
     private interface FolderChoice{void choose(DirectTransferStorage.Node folder);}
     private void createFolderDialog(DirectTransferStorage.Node parent,FolderChoice after){
@@ -1283,6 +1294,213 @@ public final class DirectTransferActivity extends Activity {
             useAppDestination(folder);showMode(true);
         }catch(Exception e){error(e);}
     }
+    private boolean manageable(DirectTransferStorage.Node node){
+        try{return node!=null&&node.file!=null&&DirectTransferFileOps.managed(defaultRoot().file,node.file,false)!=null;}
+        catch(Exception e){return false;}
+    }
+    private String relativeItem(DirectTransferStorage.Node node)throws IOException{
+        return DirectTransferFileOps.relativeItem(defaultRoot().file,node.file);
+    }
+    private DirectTransferStorage.Node appImage(File base,String relative)throws IOException{
+        validatePath(relative);
+        File file=DirectTransferFileOps.managed(base,new File(base,relative),false);
+        if(!file.isFile()||!DirectTransferStorage.mimeFor(file.getName()).startsWith("image/"))
+            throw new IOException("ไม่พบรูปที่เลือก");
+        return new DirectTransferStorage.Node(file,null,file.getName(),DirectTransferStorage.mimeFor(file.getName()),file.length(),false);
+    }
+    private DirectTransferStorage.Node customCoverFor(DirectTransferStorage.Node folder){
+        try{
+            if(!folder.dir||!manageable(folder))return null;
+            File base=defaultRoot().file;
+            String path=DirectTransferFileOps.relativeItem(base,folder.file),photo=coverIndex.get(path);
+            if(photo==null||path.equals(photo)||!DirectTransferCoverIndex.within(path,photo))return null;
+            return appImage(base,photo);
+        }catch(Exception ignored){return null;}
+    }
+    private boolean saveCovers(){
+        android.content.SharedPreferences.Editor editor=getSharedPreferences(COVER_PREFS,MODE_PRIVATE).edit().clear();
+        for(Map.Entry<String,String> e:coverIndex.snapshot().entrySet())editor.putString(e.getKey(),e.getValue());
+        return editor.commit();
+    }
+    private boolean pruneCovers(File base,String affected){
+        if(affected==null||affected.isEmpty()||!base.isDirectory())return true;
+        boolean changed=false;
+        for(Map.Entry<String,String> e:coverIndex.snapshot().entrySet()){
+            if(!DirectTransferCoverIndex.within(affected,e.getKey())&&!DirectTransferCoverIndex.within(affected,e.getValue()))continue;
+            try{
+                File folder=DirectTransferFileOps.managed(base,new File(base,e.getKey()),false);
+                if(!folder.isDirectory()||!DirectTransferCoverIndex.within(e.getKey(),e.getValue()))throw new IOException("ปกไม่พร้อม");
+                appImage(base,e.getValue());
+            }catch(Exception ex){changed|=coverIndex.clear(e.getKey());}
+        }
+        return !changed||saveCovers();
+    }
+    private void updateReceiveAfterRename(String oldPath,String newPath){
+        if(!"app".equals(destinationKind))return;
+        String remembered=getPreferences(0).getString("app_receive_folder","");
+        if(!DirectTransferCoverIndex.within(oldPath,remembered))return;
+        String next=DirectTransferCoverIndex.rebase(remembered,oldPath,newPath);
+        getPreferences(0).edit().putString("app_receive_folder",next).apply();
+        try{root=restoreAppFolder();}catch(Exception e){root=null;}
+    }
+    private void updateReceiveAfterDelete(){
+        if(!"app".equals(destinationKind))return;
+        try{root=restoreAppFolder();}catch(Exception e){root=null;}
+    }
+    private void chooseFolderCover(DirectTransferStorage.Node owner){
+        if(busy||!owner.dir||!manageable(owner)){toast("เลือกปกได้เฉพาะโฟลเดอร์ในพื้นที่แอป");return;}
+        coverOwner=owner;coverCandidates=new ArrayList<>();clearScreens();inCoverPicker=true;atHome=false;
+        LinearLayout screen=new LinearLayout(this);screen.setOrientation(LinearLayout.VERTICAL);screen.setBackgroundColor(BG);applyInsets(screen,12,8,12,8);
+        TextView header=label("เลือกภาพปก • "+owner.name,22,TEXT);header.setTypeface(Typeface.DEFAULT_BOLD);header.setMaxLines(2);screen.addView(header);
+        LinearLayout top=new LinearLayout(this);
+        compact(top,"‹ กลับ",this::refreshGallery,1,false);
+        compact(top,"ปกอัตโนมัติ",()->resetCover(owner),1,false);
+        screen.addView(top,new LinearLayout.LayoutParams(-1,-2));
+        galleryGrid=new GridView(this);galleryGrid.setNumColumns(GridView.AUTO_FIT);galleryGrid.setColumnWidth(dp(155));
+        galleryGrid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);galleryGrid.setHorizontalSpacing(dp(8));galleryGrid.setVerticalSpacing(dp(8));
+        screen.addView(galleryGrid,new LinearLayout.LayoutParams(-1,0,1));
+        status=label("กำลังหารูปในโฟลเดอร์และโฟลเดอร์ย่อย...",14,MUTED);screen.addView(status);
+        setContentView(screen);
+        runJob(()->{
+            List<DirectTransferStorage.Node> pictures=new ArrayList<>();
+            ArrayDeque<DirectTransferStorage.Node> queue=new ArrayDeque<>();queue.add(owner);
+            int visited=0;File base=defaultRoot().file;
+            while(!queue.isEmpty()){
+                check();DirectTransferStorage.Node dir=queue.removeFirst();
+                DirectTransferFileOps.managedFolder(base,dir.file);
+                for(DirectTransferStorage.Node node:storage.children(dir)){
+                    check();if(++visited>50000)throw new IOException("จำนวนรายการมากเกินขีดจำกัดการเลือกภาพปก");
+                    if(node.file==null)continue;
+                    DirectTransferFileOps.managed(base,node.file,false);
+                    if(node.dir)queue.addLast(node);else if(node.isImage())pictures.add(node);
+                }
+            }
+            check();ui(()->{
+                if(!inCoverPicker||coverOwner!=owner)return;
+                coverCandidates=pictures;bindCoverChoices(owner);
+            });
+            return pictures.isEmpty()?"ไม่มีรูปในโฟลเดอร์นี้":"พบ "+pictures.size()+" รูป • แตะรูปที่ต้องการเพื่อทำปก";
+        });
+    }
+    private void bindCoverChoices(DirectTransferStorage.Node owner){
+        if(!inCoverPicker||galleryGrid==null)return;
+        if(galleryAdapter!=null)galleryAdapter.close();
+        galleryAdapter=new DirectTransferGallery(this,storage,coverCandidates,thumbnailWorker,thumbnailCache,132,null,null,node->{
+            try{return owner.file.toPath().relativize(node.file.toPath()).toString().replace(File.separatorChar,'/');}
+            catch(Exception e){return node.name;}
+        });
+        galleryGrid.setAdapter(galleryAdapter);
+        galleryGrid.setOnItemClickListener((parent,view,pos,id)->{
+            if(!busy&&inCoverPicker&&pos>=0&&pos<coverCandidates.size())applyCover(owner,coverCandidates.get(pos));
+        });
+    }
+    private void applyCover(DirectTransferStorage.Node owner,DirectTransferStorage.Node photo){
+        if(busy||!manageable(owner)||!manageable(photo)||!owner.dir||!photo.isImage())return;
+        final String[] outcome={null};
+        runJob(()->{
+            try{
+                File base=defaultRoot().file;
+                String folderPath=DirectTransferFileOps.relativeItem(base,owner.file),photoPath=DirectTransferFileOps.relativeItem(base,photo.file);
+                if(!DirectTransferCoverIndex.within(folderPath,photoPath)||folderPath.equals(photoPath))throw new IOException("รูปปกต้องอยู่ในโฟลเดอร์นี้");
+                DirectTransferStorage.Node checked=appImage(base,photoPath);
+                Bitmap test=DirectTransferGallery.decode(storage,checked,340);test.recycle();check();
+                coverIndex.set(folderPath,photoPath);
+                outcome[0]=saveCovers()?"ตั้งภาพปกแล้ว":"ตั้งภาพปกแล้ว แต่บันทึกค่าถาวรไม่สำเร็จ";
+            }catch(Exception e){outcome[0]="ตั้งภาพปกไม่สำเร็จ: "+describe(e);}
+            catch(OutOfMemoryError e){outcome[0]="ตั้งภาพปกไม่สำเร็จ: หน่วยความจำไม่เพียงพอ";}
+            return outcome[0];
+        },()->{
+            if(outcome[0]!=null){
+                if(outcome[0].startsWith("ตั้งภาพปกแล้ว"))refreshGallery();
+                toast(outcome[0]);
+            }
+        });
+    }
+    private void resetCover(DirectTransferStorage.Node owner){
+        if(busy||!manageable(owner)||!owner.dir)return;
+        try{
+            coverIndex.clear(relativeItem(owner));boolean saved=saveCovers();
+            refreshGallery();toast(saved?"กลับไปใช้ปกอัตโนมัติแล้ว":"เปลี่ยนปกแล้ว แต่บันทึกค่าถาวรไม่สำเร็จ");
+        }catch(Exception e){error(e);}
+    }
+    private void renameItem(DirectTransferStorage.Node node){
+        if(busy||!manageable(node)){toast("เปลี่ยนชื่อได้เฉพาะรายการในพื้นที่แอป");return;}
+        // Keep the file extension (APK/JPG/etc.) intact; the user edits only the filename.
+        int dot=node.dir?-1:node.name.lastIndexOf('.');
+        final String extension=dot>0?node.name.substring(dot):"";
+        String baseName=dot>0?node.name.substring(0,dot):node.name;
+        LinearLayout content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(20),dp(10),dp(20),dp(6));
+        EditText input=new EditText(this);input.setSingleLine(true);input.setText(baseName);input.selectAll();content.addView(input);
+        if(!extension.isEmpty()){
+            TextView hint=new TextView(this);hint.setText("นามสกุลไฟล์คงเดิม: "+extension);content.addView(hint);
+        }
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(node.dir?"เปลี่ยนชื่อโฟลเดอร์":"เปลี่ยนชื่อไฟล์").setView(content)
+            .setPositiveButton("บันทึก",null).setNegativeButton("ยกเลิก",null).create();
+        dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+            String edited=input.getText().toString().trim();
+            String name=edited+extension;
+            try{
+                if(edited.isEmpty())throw new IOException("กรุณาใส่ชื่อใหม่");
+                if(busy)return;
+                File base=defaultRoot().file;
+                String oldPath=DirectTransferFileOps.relativeItem(base,node.file);
+                File renamed=DirectTransferFileOps.renameLocal(base,node.file,name);
+                String newPath=DirectTransferFileOps.relativeItem(base,renamed);
+                dialog.dismiss();
+                boolean metadataOk=true;
+                try{if(coverIndex.remap(oldPath,newPath))metadataOk=saveCovers();}catch(Exception ex){metadataOk=false;}
+                updateReceiveAfterRename(oldPath,newPath);
+                refreshGallery();toast(metadataOk?"เปลี่ยนชื่อสำเร็จ":"เปลี่ยนชื่อสำเร็จ แต่บันทึกข้อมูลปกไม่สำเร็จ");
+            }catch(Exception e){input.setError(e.getMessage());}
+        }));
+        dialog.show();
+    }
+    private void confirmDeleteTree(DirectTransferStorage.Node node){
+        if(busy||!manageable(node)||!node.dir){toast("ลบได้เฉพาะโฟลเดอร์ในพื้นที่แอป");return;}
+        final DirectTransferFileOps.DeletePlan[] planned={null};
+        final String[] failure={null};
+        runJob(()->{
+            try{
+                report("กำลังนับไฟล์และโฟลเดอร์ย่อย...");
+                planned[0]=DirectTransferFileOps.prepareDeleteTree(defaultRoot().file,node.file);check();
+                return "ตรวจสอบรายการลบแล้ว";
+            }catch(Exception e){planned[0]=null;failure[0]=describe(e);return "ยังไม่ได้ลบ: "+failure[0];}
+        },()->{
+            if(planned[0]==null){if(failure[0]!=null)toast(failure[0]);return;}
+            if(cancelled)return;
+            DirectTransferFileOps.DeletePlan plan=planned[0];
+            String displayPath=plan.root.toPath().relativize(plan.folder.toPath()).toString().replace(File.separatorChar,'/');
+            AlertDialog dialog=new AlertDialog.Builder(this).setTitle("ลบทั้งโฟลเดอร์?")
+                .setMessage("BYD Transfer / "+displayPath.replace("/"," / ")+"\n\n"+plan.files+" ไฟล์ • "+Math.max(0,plan.folders-1)+" โฟลเดอร์ย่อย\nขนาดรวม "+human(plan.bytes)+"\n\nจะลบทั้งหมดภายในโฟลเดอร์นี้ รวมถึงรูปและไฟล์อื่น กู้คืนจากแอปไม่ได้ และไม่กระทบต้นฉบับที่มือถือ")
+                .setPositiveButton("ลบทั้งหมด",(d,w)->deleteConfirmedTree(plan))
+                .setNegativeButton("ยกเลิก",null).create();
+            dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xffd32f2f));
+            dialog.show();
+        });
+    }
+    private void deleteConfirmedTree(DirectTransferFileOps.DeletePlan plan){
+        if(busy)return;
+        final String[] outcome={null};
+        runJob(()->{
+            String path=plan.root.toPath().relativize(plan.folder.toPath()).toString().replace(File.separatorChar,'/');
+            try{
+                report("กำลังลบเฉพาะโฟลเดอร์ที่ยืนยัน...");
+                int count=DirectTransferFileOps.executeDeleteTree(plan);
+                boolean saved=true;
+                try{if(coverIndex.removePath(path))saved=saveCovers();}catch(Exception ex){saved=false;}
+                outcome[0]="ลบสำเร็จ "+count+" รายการ"+(saved?"":" • บันทึกข้อมูลปกไม่สำเร็จ");
+            }catch(DirectTransferFileOps.DeleteFailure e){
+                outcome[0]=e.getMessage();
+                try{if(!pruneCovers(plan.root,path))outcome[0]+=" • บันทึกข้อมูลปกไม่สำเร็จ";}catch(Exception ignored){}
+            }catch(Exception e){
+                outcome[0]="ยังไม่ได้ลบ: "+describe(e);
+            }
+            return outcome[0];
+        },()->{
+            updateReceiveAfterDelete();refreshGallery();
+            if(outcome[0]!=null)toast(outcome[0]);
+        });
+    }
     private void pickMoveFolder(DirectTransferStorage.Node source){
         if(!isAppNode(source)||source.dir)return;
         try{
@@ -1292,8 +1510,13 @@ public final class DirectTransferActivity extends Activity {
                         .setMessage(source.name+"\nไปยัง "+appPath(folder)+"\nไม่เขียนทับไฟล์เดิม")
                         .setPositiveButton("ย้าย",(d,w)->{
                             try{
-                                DirectTransferFileOps.moveLocal(defaultRoot().file,source.file,folder.file);
-                                refreshGallery();toast("ย้ายไฟล์สำเร็จ");
+                                File base=defaultRoot().file;
+                                String oldPath=DirectTransferFileOps.relativeItem(base,source.file);
+                                DirectTransferFileOps.moveLocal(base,source.file,folder.file);
+                                String newPath=DirectTransferFileOps.relativeItem(base,new File(folder.file,source.name));
+                                boolean saved=true;
+                                try{if(coverIndex.remap(oldPath,newPath))saved=saveCovers();}catch(Exception ex){saved=false;}
+                                refreshGallery();toast(saved?"ย้ายไฟล์สำเร็จ":"ย้ายไฟล์สำเร็จ แต่บันทึกข้อมูลปกไม่สำเร็จ");
                             }catch(Exception e){error(e);}
                         }).setNegativeButton("ยกเลิก",null).show();
                 }catch(Exception e){error(e);}
@@ -1301,32 +1524,36 @@ public final class DirectTransferActivity extends Activity {
         }catch(Exception e){error(e);}
     }
     private void confirmDelete(DirectTransferStorage.Node node){
-        if(!isAppNode(node)){toast("ลบได้เฉพาะไฟล์ในพื้นที่แอป");return;}
-        new AlertDialog.Builder(this).setTitle(node.dir?"ลบโฟลเดอร์ว่าง?":"ลบไฟล์นี้จากรถ?")
-            .setMessage(node.name+"\n"+(node.dir?"ระบบจะไม่ลบโฟลเดอร์ที่ยังมีไฟล์หรือโฟลเดอร์ย่อย":"ลบเฉพาะไฟล์ในรถ ไม่กระทบต้นฉบับบนมือถือ กู้คืนจากแอปไม่ได้"))
+        if(busy||!manageable(node)){toast("ลบได้เฉพาะไฟล์ในพื้นที่แอป");return;}
+        if(node.dir){confirmDeleteTree(node);return;}
+        new AlertDialog.Builder(this).setTitle("ลบไฟล์นี้?")
+            .setMessage(node.name+"\nลบเฉพาะไฟล์ในพื้นที่ BYD Transfer ไม่กระทบต้นฉบับที่ผู้ส่ง กู้คืนจากแอปไม่ได้")
             .setPositiveButton("ลบ",(d,w)->{
                 try{
-                    DirectTransferFileOps.deleteLocal(defaultRoot().file,node.file);
-                    // A deleted, remembered receive folder must not be silently recreated or redirected.
-                    if(root!=null&&root.file!=null&&node.file.equals(root.file))root=null;
+                    File base=defaultRoot().file;String path=DirectTransferFileOps.relativeItem(base,node.file);
+                    DirectTransferFileOps.deleteLocal(base,node.file);
+                    boolean saved=!coverIndex.removePath(path)||saveCovers();
                     if(inViewer&&viewerImages.size()>1){
                         viewerImages.remove(node);galleryNodes.remove(node);thumbnailCache.evictAll();
                         viewerIndex=Math.min(viewerIndex,viewerImages.size()-1);loadViewerImage();
                     }else refreshGallery();
-                    toast("ลบสำเร็จ");
+                    toast(saved?"ลบสำเร็จ":"ลบสำเร็จ แต่บันทึกข้อมูลปกไม่สำเร็จ");
                 }catch(Exception e){error(e);}
             }).setNegativeButton("ยกเลิก",null).show();
     }
     private void showItem(DirectTransferStorage.Node node){
         List<String> names=new ArrayList<>();List<Runnable> choices=new ArrayList<>();
-        boolean managed=isAppNode(node);
+        boolean managed=manageable(node);
         if(node.dir){
             names.add("เปิดโฟลเดอร์");choices.add(()->{
                 ArrayList<DirectTransferStorage.Node> p=new ArrayList<>(galleryParents);p.add(galleryFolder);showExplorer(node,p);
             });
             if(managed){
                 names.add("รับไฟล์เข้าโฟลเดอร์นี้");choices.add(()->setReceiveHere(node));
-                names.add("ลบโฟลเดอร์ (เฉพาะว่าง)");choices.add(()->confirmDelete(node));
+                names.add("เลือกภาพปกจากรูปในโฟลเดอร์");choices.add(()->chooseFolderCover(node));
+                try{if(coverIndex.get(relativeItem(node))!=null){names.add("คืนปกอัตโนมัติ");choices.add(()->resetCover(node));}}catch(Exception ignored){}
+                names.add("เปลี่ยนชื่อโฟลเดอร์");choices.add(()->renameItem(node));
+                names.add("ลบทั้งโฟลเดอร์และไฟล์ภายใน");choices.add(()->confirmDeleteTree(node));
             }
             new AlertDialog.Builder(this).setTitle(node.name).setItems(names.toArray(new String[0]),(d,w)->choices.get(w).run()).setNegativeButton("ปิด",null).show();
             return;
@@ -1335,6 +1562,10 @@ public final class DirectTransferActivity extends Activity {
             names.add("ดูรูปเต็มจอ");choices.add(()->openViewer(node));
         }
         if(managed){
+            if(node.isImage()&&galleryFolder!=null&&manageable(galleryFolder)){
+                names.add("ใช้รูปนี้เป็นปกโฟลเดอร์");choices.add(()->applyCover(galleryFolder,node));
+            }
+            names.add("เปลี่ยนชื่อไฟล์");choices.add(()->renameItem(node));
             names.add("ย้ายไปโฟลเดอร์ในแอป");choices.add(()->pickMoveFolder(node));
             names.add("ลบไฟล์นี้");choices.add(()->confirmDelete(node));
         }
@@ -1354,7 +1585,7 @@ public final class DirectTransferActivity extends Activity {
     private String describe(Exception e){String message=e.getMessage();return e.getClass().getSimpleName()+(message==null||message.isEmpty()?"":": "+message);}
     @Override public void onBackPressed(){
         if(busy){cancel();return;}
-        if(inFolderPicker)sourceBack();else if(inViewer)backToGallery();else if(inGallery)galleryBack();else if(atHome)finish();else home();
+        if(inCoverPicker)refreshGallery();else if(inFolderPicker)sourceBack();else if(inViewer)backToGallery();else if(inGallery)galleryBack();else if(atHome)finish();else home();
     }
     @Override protected void onStop(){super.onStop();if(busy)cancel();}
     @Override protected void onDestroy(){
