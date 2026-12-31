@@ -117,7 +117,7 @@ final class DirectTransferStorage {
                 while(c.moveToNext()){
                     if(result.size()>=DirectTransferProtocol.MAX_FILES)throw new IOException("จำนวนรายการเกินขีดจำกัด");
                     String name=c.getString(1),mime=c.getString(2);boolean dir=DIR.equals(mime);
-                    if(name==null)continue;
+                    if(name==null)throw new IOException("พบไฟล์หรือโฟลเดอร์ที่ Android ไม่รายงานชื่อ");
                     result.add(new Node(null,DocumentsContract.buildDocumentUriUsingTree(parent.uri,c.getString(0)),name,
                         mime==null?mimeFor(name):mime,dir?0:c.isNull(3)?-1:c.getLong(3),dir));
                 }
@@ -126,24 +126,23 @@ final class DirectTransferStorage {
         Collections.sort(result,(a,b)->a.dir!=b.dir?(a.dir?-1:1):String.CASE_INSENSITIVE_ORDER.compare(a.name,b.name));
         return result;
     }
-    List<Item> folder(Uri root)throws IOException{
+    /** Build one batch from checked folders under the exact Android SAF grant. */
+    List<Item> folders(Uri root,Collection<String> paths)throws IOException{
         Node start=treeRoot(root);
-        if(!start.dir)throw new IOException("กรุณาเลือกโฟลเดอร์");
+        DirectTransferFolderPlan.Tree<Node> tree=new DirectTransferFolderPlan.Tree<Node>(){
+            public String name(Node n){return n.name;}
+            public boolean directory(Node n){return n.dir;}
+            public String id(Node n){return n.uri==null?null:n.uri.getAuthority()+":"+DocumentsContract.getDocumentId(n.uri);}
+            public long size(Node n){return n.size;}
+            public String mime(Node n){return n.mime;}
+            public List<Node> children(Node n)throws IOException{return DirectTransferStorage.this.children(n);}
+        };
         List<Item> result=new ArrayList<>();
-        walk(start,"",new HashSet<>(),result);
+        for(DirectTransferFolderPlan.Planned<Node> item:DirectTransferFolderPlan.build(tree,start,paths))
+            result.add(new Item(item.entry,item.node.uri));
         return result;
     }
-    private void walk(Node node,String parent,Set<String> seen,List<Item> result)throws IOException{
-        if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
-        DirectTransferProtocol.validateName(node.name);
-        String path=parent.isEmpty()?node.name:parent+"/"+node.name;
-        if(result.size()>=DirectTransferProtocol.MAX_FILES)throw new IOException("จำนวนรายการเกินขีดจำกัด");
-        result.add(new Item(new DirectTransferProtocol.Entry(path,node.dir,node.size,node.mime),node.uri));
-        if(node.dir){
-            if(!seen.add(node.uri.toString()))throw new IOException("พบโฟลเดอร์วนซ้ำ");
-            for(Node child:children(node))walk(child,path,seen,result);
-        }
-    }
+    List<Item> folder(Uri root)throws IOException{return folders(root,Collections.singletonList(""));}
     InputStream open(Uri uri)throws IOException {
         InputStream in=resolver.openInputStream(uri);
         if(in==null)throw new IOException("เปิดอ่านไฟล์ไม่ได้");
