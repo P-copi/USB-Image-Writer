@@ -1,0 +1,143 @@
+package com.pcopi.bydphonespace;
+
+import android.content.Context;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.media.ExifInterface;
+import android.text.TextUtils;
+import android.util.LruCache;
+import android.view.*;
+import android.widget.*;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+/** A recyclable, asynchronous gallery. No source image is modified. */
+final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
+    interface Open {void open(int position);}
+    private final Context context;
+    private final DirectTransferStorage storage;
+    private final List<DirectTransferStorage.Node> nodes;
+    private final ExecutorService thumbnails;
+    private final LruCache<String,Bitmap> cache;
+    private final int tileHeight;
+    private volatile boolean closed;
+
+    DirectTransferGallery(Context c,DirectTransferStorage storage,List<DirectTransferStorage.Node> nodes,
+                          ExecutorService executor,LruCache<String,Bitmap> cache,int height){
+        this.context=c;this.storage=storage;this.nodes=nodes;thumbnails=executor;this.cache=cache;tileHeight=height;
+    }
+    static int dp(Context c,int n){return (int)(n*c.getResources().getDisplayMetrics().density+.5f);}
+    static GradientDrawable rounded(int color,float radius){
+        GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(radius);return d;
+    }
+    static LruCache<String,Bitmap> newCache(){
+        // Bounded by bytes, not image count; reserve modest memory for older head units.
+        long max=Runtime.getRuntime().maxMemory();
+        int bytes=(int)Math.min(24L*1024*1024,Math.max(4L*1024*1024,max/10));
+        return new LruCache<String,Bitmap>(bytes){
+            @Override protected int sizeOf(String key,Bitmap value){return value.getAllocationByteCount();}
+        };
+    }
+    @Override public int getCount(){return nodes.size();}
+    @Override public Object getItem(int position){return nodes.get(position);}
+    @Override public long getItemId(int position){return position;}
+    private static final class Holder{
+        ImageView image; TextView icon,name,details;Future<?> future;String key;
+    }
+    private TextView text(int size,int color){
+        TextView t=new TextView(context);t.setTextSize(size);t.setTextColor(color);t.setGravity(Gravity.CENTER_VERTICAL);return t;
+    }
+    @Override public View getView(int position,View convert,ViewGroup parent){
+        Holder h;
+        if(convert==null){
+            LinearLayout tile=new LinearLayout(context);tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setPadding(dp(context,6),dp(context,6),dp(context,6),dp(context,7));
+            tile.setBackground(rounded(0xff16283b,dp(context,12)));
+            FrameLayout photo=new FrameLayout(context);photo.setBackground(rounded(0xff21394d,dp(context,8)));
+            photo.setClipToOutline(true);
+            ImageView image=new ImageView(context);image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            photo.addView(image,new FrameLayout.LayoutParams(-1,-1));
+            TextView icon=text(36,0xff9bcde9);icon.setGravity(Gravity.CENTER);icon.setTypeface(Typeface.DEFAULT_BOLD);
+            photo.addView(icon,new FrameLayout.LayoutParams(-1,-1));tile.addView(photo,new LinearLayout.LayoutParams(-1,dp(context,tileHeight)));
+            TextView name=text(14,0xfff2f7fc);name.setMaxLines(2);name.setEllipsize(TextUtils.TruncateAt.END);name.setPadding(dp(context,3),dp(context,5),dp(context,3),0);
+            tile.addView(name,new LinearLayout.LayoutParams(-1,dp(context,46)));
+            TextView details=text(12,0xffb5c8dc);details.setSingleLine(true);details.setPadding(dp(context,3),0,dp(context,3),0);
+            tile.addView(details,new LinearLayout.LayoutParams(-1,dp(context,23)));
+            h=new Holder();h.image=image;h.icon=icon;h.name=name;h.details=details;tile.setTag(h);convert=tile;
+        }else h=(Holder)convert.getTag();
+        if(h.future!=null)h.future.cancel(true);
+        DirectTransferStorage.Node node=nodes.get(position);h.name.setText(node.name);
+        h.details.setText(node.dir?"โฟลเดอร์":(node.isApk()?"APK  •  ":"")+(node.size<0?"ไม่ทราบขนาด":String.format(Locale.ROOT,"%.2f MB",node.size/1048576.0)));
+        h.image.setImageDrawable(null);h.icon.setVisibility(View.VISIBLE);
+        h.icon.setText(node.dir?"📁":node.isApk()?"APK":node.isImage()?"…":"FILE");
+        h.icon.setTextColor(node.isApk()?0xff77e6a4:0xff9bcde9);
+        final String key=key(node);
+        h.key=key;
+        if(node.isImage()&&!closed){
+            Bitmap hit=cache.get(key);
+            if(hit!=null){h.image.setImageBitmap(hit);h.icon.setVisibility(View.GONE);}
+            else{
+                final Holder target=h;
+                try{
+                    h.future=thumbnails.submit(()->{
+                        if(closed||Thread.currentThread().isInterrupted())return;
+                        Bitmap bmp=null;
+                        try{bmp=decode(storage,node,340);}catch(Exception|OutOfMemoryError ignored){}
+                        if(closed||Thread.currentThread().isInterrupted()){
+                            if(bmp!=null)bmp.recycle();return;
+                        }
+                        if(bmp!=null)cache.put(key,bmp);
+                        final Bitmap result=bmp;
+                        target.image.post(()->{
+                            if(closed||!key.equals(target.key))return;
+                            if(result!=null){target.image.setImageBitmap(result);target.icon.setVisibility(View.GONE);}
+                            else target.icon.setText("รูปภาพ");
+                        });
+                    });
+                }catch(RejectedExecutionException ignored){}
+            }
+        }
+        return convert;
+    }
+    private static String key(DirectTransferStorage.Node n){
+        return (n.file!=null?n.file.getAbsolutePath()+"|"+n.file.lastModified():String.valueOf(n.uri))+"|"+n.size;
+    }
+    @Override public void close(){closed=true;}
+    /** Decode a sampled copy; honour EXIF rotation/mirroring for both files and SAF/Downloads. */
+    static Bitmap decode(DirectTransferStorage storage,DirectTransferStorage.Node node,int maxEdge)throws IOException{
+        BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;
+        try(InputStream in=storage.open(node)){BitmapFactory.decodeStream(in,null,o);}
+        if(o.outWidth<=0||o.outHeight<=0)throw new IOException("ไม่สามารถอ่านรูปนี้ได้");
+        if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
+        int sample=DirectTransferFileOps.sampleSize(o.outWidth,o.outHeight,maxEdge);
+        o.inJustDecodeBounds=false;o.inSampleSize=sample;o.inPreferredConfig=Bitmap.Config.ARGB_8888;
+        Bitmap bmp;
+        try(InputStream in=storage.open(node)){bmp=BitmapFactory.decodeStream(in,null,o);}
+        if(bmp==null)throw new IOException("ไม่สามารถแสดงรูปนี้ได้");
+        try{
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
+            int orientation=ExifInterface.ORIENTATION_NORMAL;
+            try(InputStream in=storage.open(node)){
+                orientation=new ExifInterface(in).getAttributeInt(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL);
+            }catch(Exception ignored){}
+            Matrix m=new Matrix();
+            switch(orientation){
+                case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:m.postScale(-1,1);break;
+                case ExifInterface.ORIENTATION_ROTATE_180:m.postRotate(180);break;
+                case ExifInterface.ORIENTATION_FLIP_VERTICAL:m.postScale(1,-1);break;
+                case ExifInterface.ORIENTATION_TRANSPOSE:m.postRotate(90);m.postScale(-1,1);break;
+                case ExifInterface.ORIENTATION_ROTATE_90:m.postRotate(90);break;
+                case ExifInterface.ORIENTATION_TRANSVERSE:m.postRotate(-90);m.postScale(-1,1);break;
+                case ExifInterface.ORIENTATION_ROTATE_270:m.postRotate(270);break;
+                default:break;
+            }
+            if(!m.isIdentity()){
+                try{Bitmap oriented=Bitmap.createBitmap(bmp,0,0,bmp.getWidth(),bmp.getHeight(),m,true);
+                    if(oriented!=bmp){bmp.recycle();bmp=oriented;}}
+                catch(OutOfMemoryError ignored){/* fall back to unrotated preview; original stays unchanged */}
+            }
+            return bmp;
+        }catch(IOException|RuntimeException e){bmp.recycle();throw e;}
+    }
+}

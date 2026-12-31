@@ -5,9 +5,11 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.MediaStore;
+import android.os.Build;
+import android.os.Environment;
 import android.webkit.MimeTypeMap;
 import java.io.*;
-import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.*;
 import static android.provider.DocumentsContract.Document.*;
@@ -22,9 +24,17 @@ final class DirectTransferStorage {
     }
     static final class Node {
         final File file; final Uri uri; final String name,mime; final long size; final boolean dir;
-        Node(File f,Uri u,String n,String m,long s,boolean d){file=f;uri=u;name=n;mime=m;size=s;dir=d;}
+        // Non-null only for the app-owned, public Downloads virtual root.
+        final String downloadsPath;
+        Node(File f,Uri u,String n,String m,long s,boolean d){this(f,u,n,m,s,d,null);}
+        Node(File f,Uri u,String n,String m,long s,boolean d,String downloads){file=f;uri=u;name=n;mime=m;size=s;dir=d;downloadsPath=downloads;}
+        boolean isImage(){return !dir&&(mime.startsWith("image/")||mimeFor(name).startsWith("image/"));}
+        boolean isApk(){return !dir&&name.toLowerCase(Locale.ROOT).endsWith(".apk");}
+
     }
     static String mimeFor(String name) {
+        if(name==null)return "application/octet-stream";
+        if(name.toLowerCase(Locale.ROOT).endsWith(".apk"))return "application/vnd.android.package-archive";
         int dot=name.lastIndexOf('.');
         String type=dot<0?null:MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot+1).toLowerCase(Locale.ROOT));
         return type==null?"application/octet-stream":type;
@@ -58,14 +68,45 @@ final class DirectTransferStorage {
         if(!root.isDirectory()&&!root.mkdirs())throw new IOException("สร้างโฟลเดอร์ไม่สำเร็จ");
         return new Node(root.getCanonicalFile(),null,root.getName(),DIR,0,true);
     }
+    Node downloadsRoot()throws IOException{
+        if(Build.VERSION.SDK_INT<29)throw new IOException("Downloads โดยตรงต้องใช้ Android 10 ขึ้นไป • ใช้ตัวเลือกโฟลเดอร์แทน");
+        return new Node(null,null,"Downloads / BYD Transfer",DIR,0,true,Environment.DIRECTORY_DOWNLOADS+"/BYD Transfer/");
+    }
+    private Uri downloadsCollection(){
+        return MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+    }
+    private List<Node> downloadChildren(Node parent)throws IOException{
+        if(Build.VERSION.SDK_INT<29)throw new IOException("ระบบไม่รองรับ Downloads");
+        List<Node> result=new ArrayList<>();
+        String[] projection={MediaStore.MediaColumns._ID,MediaStore.MediaColumns.DISPLAY_NAME,MediaStore.MediaColumns.MIME_TYPE,MediaStore.MediaColumns.SIZE};
+        try(Cursor c=resolver.query(downloadsCollection(),projection,
+                MediaStore.MediaColumns.RELATIVE_PATH+"=? AND "+MediaStore.MediaColumns.IS_PENDING+"=0",
+                new String[]{parent.downloadsPath},null)){
+            if(c==null)throw new IOException("ไม่สามารถอ่าน Downloads ได้");
+            while(c.moveToNext()){
+                if(result.size()>=DirectTransferProtocol.MAX_FILES)throw new IOException("จำนวนรายการเกินขีดจำกัด");
+                String name=c.getString(1),mime=c.getString(2);
+                if(name!=null)result.add(new Node(null,ContentUris.withAppendedId(downloadsCollection(),c.getLong(0)),name,
+                    mime==null?mimeFor(name):mime,c.isNull(3)?-1:c.getLong(3),false));
+            }
+        }
+        return result;
+    }
+    // Downloads is a flat MediaStore destination, not a raw filesystem tree.
+    void validateDestination(Node root,List<DirectTransferProtocol.Entry> entries)throws IOException{
+        if(root.downloadsPath!=null)DirectTransferFileOps.validateFlat(entries);
+    }
     List<Node> children(Node parent)throws IOException {
         if(!parent.dir)throw new IOException("Not a folder");
         List<Node> result=new ArrayList<>();
-        if(parent.file!=null){
+        if(parent.downloadsPath!=null){
+            result.addAll(downloadChildren(parent));
+        }else if(parent.file!=null){
             File[] entries=parent.file.listFiles();
             if(entries==null)throw new IOException("อ่านโฟลเดอร์ไม่สำเร็จ");
             for(File f:entries){
                 if(!f.getCanonicalFile().equals(f.getAbsoluteFile()))continue; // no links
+                if(f.getName().startsWith(".byd-part-")&&f.getName().endsWith(".tmp"))continue; // never show unfinished transfer
                 result.add(new Node(f,null,f.getName(),f.isDirectory()?DIR:mimeFor(f.getName()),f.isDirectory()?0:f.length(),f.isDirectory()));
             }
         }else{
@@ -76,6 +117,7 @@ final class DirectTransferStorage {
                 while(c.moveToNext()){
                     if(result.size()>=DirectTransferProtocol.MAX_FILES)throw new IOException("จำนวนรายการเกินขีดจำกัด");
                     String name=c.getString(1),mime=c.getString(2);boolean dir=DIR.equals(mime);
+                    if(name==null)continue;
                     result.add(new Node(null,DocumentsContract.buildDocumentUriUsingTree(parent.uri,c.getString(0)),name,
                         mime==null?mimeFor(name):mime,dir?0:c.isNull(3)?-1:c.getLong(3),dir));
                 }
@@ -119,6 +161,7 @@ final class DirectTransferStorage {
         return match;
     }
     private Node folder(Node parent,String name)throws IOException{
+        if(parent.downloadsPath!=null)throw new IOException("Downloads ไม่รองรับโฟลเดอร์ย่อยในโหมดนี้");
         Node existing=find(parent,name);
         if(existing!=null){
             if(!existing.dir)throw new IOException("ชื่อโฟลเดอร์ชนกับไฟล์: "+name);
@@ -162,19 +205,12 @@ final class DirectTransferStorage {
     }
     void publish(Target t,File stage,String mime,byte[] hash)throws IOException{
         if(find(t.parent,t.name)!=null)throw new IOException("มีไฟล์ชื่อนี้อยู่แล้ว");
+        if(t.name.toLowerCase(Locale.ROOT).endsWith(".apk"))mime="application/vnd.android.package-archive";
+        if(t.parent.downloadsPath!=null){
+            publishDownloads(t,stage,mime,hash);return;
+        }
         if(t.parent.file!=null){
-            File tmp=File.createTempFile(".byd-part-",".tmp",t.parent.file);
-            try{
-                try(InputStream in=new FileInputStream(stage); FileOutputStream out=new FileOutputStream(tmp)){
-                    copy(in,out);out.getFD().sync();
-                }
-                try(InputStream in=new FileInputStream(tmp)){
-                    if(!MessageDigest.isEqual(hash,DirectTransferProtocol.hash(in)))throw new IOException("SHA-256 หลังเขียนไม่ตรง");
-                }
-                // Files.move without REPLACE_EXISTING must not overwrite a destination.
-                if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
-                Files.move(tmp.toPath(),new File(t.parent.file,t.name).toPath());
-            }finally{if(tmp.exists())tmp.delete();}
+            DirectTransferFileOps.publishLocal(t.parent.file,t.name,stage,hash);
         }else {
             Node made=createDoc(t.parent,t.name,mime);
             boolean ok=false;
@@ -192,9 +228,57 @@ final class DirectTransferStorage {
             }
         }
     }
+    private void assertDownloadName(Uri uri,String name,String path)throws IOException{
+        try(Cursor c=resolver.query(uri,new String[]{MediaStore.MediaColumns.DISPLAY_NAME,MediaStore.MediaColumns.RELATIVE_PATH},null,null,null)){
+            if(c==null||!c.moveToFirst()||!name.equals(c.getString(0))||!path.equals(c.getString(1)))
+                throw new IOException("Downloads เปลี่ยนชื่อหรือปลายทาง • ไม่เขียนทับไฟล์เดิม");
+        }
+    }
+    private void publishDownloads(Target t,File stage,String mime,byte[] hash)throws IOException{
+        if(Build.VERSION.SDK_INT<29)throw new IOException("ระบบไม่รองรับ Downloads");
+        ContentValues values=new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME,t.name);
+        values.put(MediaStore.MediaColumns.MIME_TYPE,mime);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH,t.parent.downloadsPath);
+        values.put(MediaStore.MediaColumns.IS_PENDING,1);
+        Uri item=resolver.insert(downloadsCollection(),values);
+        if(item==null)throw new IOException("สร้างไฟล์ใน Downloads ไม่สำเร็จ");
+        boolean completed=false;
+        try{
+            assertDownloadName(item,t.name,t.parent.downloadsPath);
+            try(InputStream in=new FileInputStream(stage);OutputStream out=resolver.openOutputStream(item,"w")){
+                if(out==null)throw new IOException("เปิด Downloads เพื่อเขียนไม่ได้");
+                copy(in,out);
+            }
+            try(InputStream in=open(item)){
+                if(!MessageDigest.isEqual(hash,DirectTransferProtocol.hash(in)))throw new IOException("SHA-256 หลังเขียน Downloads ไม่ตรง");
+            }
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
+            ContentValues done=new ContentValues();done.put(MediaStore.MediaColumns.IS_PENDING,0);
+            if(resolver.update(item,done,null,null)!=1)throw new IOException("เผยแพร่ไฟล์ใน Downloads ไม่สำเร็จ");
+            assertDownloadName(item,t.name,t.parent.downloadsPath);
+            completed=true;
+        }finally{
+            // Only delete the new MediaStore row created by THIS operation, never an existing file.
+            if(!completed)try{resolver.delete(item,null,null);}catch(Exception ignored){}
+        }
+    }
+    /** Copy an already received file to a user-selected root without changing the source. */
+    boolean copyVerified(Node source,Node targetRoot,File cache)throws IOException{
+        if(source==null||source.dir)throw new IOException("กรุณาเลือกไฟล์");
+        DirectTransferProtocol.validateName(source.name);
+        Target t=target(targetRoot,source.name);
+        if(t==null)return false;
+        if(source.size>=0&&cache.getUsableSpace()<source.size)throw new IOException("พื้นที่พักไฟล์ไม่เพียงพอ");
+        File stage=File.createTempFile("byd-copy-",".part",cache);
+        try{
+            byte[] hash;
+            try(InputStream in=open(source)){hash=DirectTransferFileOps.stage(in,stage,source.size);}
+            publish(t,stage,source.mime,hash);
+            return true;
+        }finally{stage.delete();}
+    }
     static void copy(InputStream in,OutputStream out)throws IOException{
-        byte[] buf=new byte[DirectTransferProtocol.CHUNK]; int n;
-        while((n=in.read(buf))!=-1){if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");if(n>0)out.write(buf,0,n);}
-        out.flush();
+        DirectTransferFileOps.copy(in,out);
     }
 }
