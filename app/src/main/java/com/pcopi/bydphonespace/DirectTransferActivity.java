@@ -9,6 +9,7 @@ import android.content.*;
 import android.graphics.*;
 import android.net.*;
 import android.provider.DocumentsContract;
+import android.provider.Settings;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
@@ -19,7 +20,7 @@ import javax.net.ssl.*;
 import static com.pcopi.bydphonespace.DirectTransferProtocol.*;
 
 public final class DirectTransferActivity extends Activity {
-    private static final int FILES=101, SOURCE=102, DEST=103, BROWSE_TREE=105, COPY_TREE=106;
+    private static final int FILES=101, SOURCE=102, DEST=103, BROWSE_TREE=105, COPY_TREE=106, SHARED_ACCESS=107;
     private static final int BG=0xff07101b, CARD=0xff16273a, TEXT=0xfff2f7fc, MUTED=0xffb5c8dc, CYAN=0xff4dc4ff;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private final List<DirectTransferStorage.Item> selected=new ArrayList<>();
@@ -38,6 +39,10 @@ public final class DirectTransferActivity extends Activity {
     private int galleryPosition;
     private boolean inGallery,inViewer,inFolderPicker;
     private Uri sourceTree;
+    private boolean sharedPicker;
+    private File sharedScope;
+    private String sharedScopeKey=Environment.DIRECTORY_DOWNLOADS;
+    private final Map<String,Boolean> checkedKinds=new HashMap<>();
     private List<DirectTransferStorage.Node> sourceTrail=new ArrayList<>(),sourceFolders=new ArrayList<>();
     private final DirectTransferFolderPlan.Selection folderChecks=new DirectTransferFolderPlan.Selection();
     private ListView sourceList;
@@ -166,7 +171,7 @@ public final class DirectTransferActivity extends Activity {
     }
     private void home(){
         layout();atHome=true;title("ส่งไฟล์ผ่าน Wi-Fi");
-        body.addView(label("BYD Phone Space V0.7.9 • ส่งหลายโฟลเดอร์",14,CYAN));
+        body.addView(label("BYD Phone Space V0.7.10 • เลือกจาก Download โดยตรง",14,CYAN));
         body.addView(label("เปิด Hotspot ที่มือถือ แล้วเชื่อม Wi-Fi จากจอรถ ใช้แอปเดียวกันทั้งสองเครื่อง ควรจอดรถก่อนใช้งาน",16,MUTED));
         primary("ส่งจากมือถือ",()->showMode(false),false);
         primary("รับที่จอรถ",()->showMode(true),false);
@@ -189,9 +194,10 @@ public final class DirectTransferActivity extends Activity {
             button("Explorer • ดูรูปและไฟล์",this::openExplorer,true);
         }else{
             selection=label(summary(),15,TEXT);body.addView(selection);
-            button("เลือกไฟล์ / รูป / APK (หลายไฟล์)",this::pickFiles,true);
-            primary("เลือกหลายโฟลเดอร์ ✓",this::openFolderPicker,true);
-            body.addView(label("ติ๊กที่ชื่อโฟลเดอร์ • ส่งพร้อมชื่อและโฟลเดอร์ย่อยทั้งหมด",14,CYAN));
+            primary("เลือกไฟล์และโฟลเดอร์ ✓",this::openSharedPicker,true);
+            body.addView(label("เปิด Download / DCIM โดยตรง • ติ๊กหลายรายการแล้วกดตกลง",14,CYAN));
+            button("เลือกไฟล์ผ่าน Android (สำรอง)",this::pickFiles,true);
+            button("เลือกโฟลเดอร์ผ่าน Android (สำรอง)",this::openFolderPicker,true);
             button("ล้างรายการที่เลือก",()->{selected.clear();selection.setText(summary());},true);
             primary("พร้อมส่ง • รอจอรถค้นหา",this::startSend,true);
             body.addView(label("ไม่ต้องเลือก IP • รอรหัสยืนยันที่แสดงบนทั้งสองเครื่อง",14,CYAN));
@@ -344,13 +350,93 @@ public final class DirectTransferActivity extends Activity {
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try{startActivityForResult(i,FILES);}catch(Exception e){error(e);}
     }
-    /** Reuse only the user-approved READ grant; never request access to all storage. */
+    /** SAF fallback: reuse only the user-approved READ grant. */
     private boolean readableTree(Uri tree){
         if(tree==null)return false;
         if((sessionTreeGrants.getOrDefault(tree,0)&Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0)return true;
         for(UriPermission grant:getContentResolver().getPersistedUriPermissions())
             if(tree.equals(grant.getUri())&&grant.isReadPermission())return true;
         return false;
+    }
+    private void openSharedPicker(){
+        if(busy)return;
+        if(Build.VERSION.SDK_INT<30){
+            toast("Android รุ่นนี้ใช้ตัวเลือกโฟลเดอร์ของระบบแทน");openFolderPicker();return;
+        }
+        if(DirectTransferStorage.sharedAccess()){
+            loadSharedScope(getPreferences(0).getString("shared_source_scope",Environment.DIRECTORY_DOWNLOADS));return;
+        }
+        new AlertDialog.Builder(this).setTitle("เปิด Download โดยตรง")
+            .setMessage("Android ต้องให้สิทธิ์เข้าถึงไฟล์ทั้งหมด (All files access) เพื่อแสดงไฟล์และหลายโฟลเดอร์ใน Download สิทธิ์ระบบนี้ครอบคลุมการอ่านและเขียนไฟล์ที่ใช้ร่วมกัน แต่ตัวเลือกส่งไฟล์ของแอปจะอ่านรายการที่คุณเลือกส่งเท่านั้น ไม่แก้ไขหรือลบต้นทาง และไม่ต้องให้สิทธิ์นี้บนรถเพื่อรับไฟล์")
+            .setPositiveButton("ไปอนุญาต",(d,w)->requestSharedAccess())
+            .setNeutralButton("ใช้ตัวเลือกเดิม",(d,w)->openFolderPicker())
+            .setNegativeButton("ยกเลิก",null).show();
+    }
+    private void requestSharedAccess(){
+        if(Build.VERSION.SDK_INT<30)return;
+        try{
+            Intent settings=new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,Uri.parse("package:"+getPackageName()));
+            startActivityForResult(settings,SHARED_ACCESS);
+        }catch(Exception first){
+            try{startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),SHARED_ACCESS);}
+            catch(Exception e){toast("ระบบไม่เปิดหน้าสิทธิ์ไฟล์ • ใช้ตัวเลือก Android สำรองได้");}
+        }
+    }
+    private boolean knownScope(String key){
+        return key.isEmpty()||Environment.DIRECTORY_DOWNLOADS.equals(key)||Environment.DIRECTORY_DCIM.equals(key)
+            ||Environment.DIRECTORY_PICTURES.equals(key)||Environment.DIRECTORY_DOCUMENTS.equals(key)
+            ||Environment.DIRECTORY_MOVIES.equals(key);
+    }
+    private void loadSharedScope(String key){
+        if(busy)return;
+        if(!DirectTransferStorage.sharedAccess()){openSharedPicker();return;}
+        sharedPicker=true;sharedScope=null;
+        sharedScopeKey=key!=null&&knownScope(key)?key:Environment.DIRECTORY_DOWNLOADS;
+        final String requested=sharedScopeKey;
+        sourceTrail=new ArrayList<>();sourceFolders=new ArrayList<>();clearSourceChecks();
+        folderPickerShell();
+        runJob(()->{
+            DirectTransferSharedSource source=storage.sharedSource();
+            File scope=requested.isEmpty()?source.root:source.directory(new File(source.root,requested));
+            DirectTransferStorage.Node rootNode=storage.sharedNode(scope);
+            List<DirectTransferStorage.Node> items=storage.sharedChildren(scope);
+            check();ui(()->{
+                sharedScope=scope;sourceTrail.add(rootNode);sourceFolders=items;
+                getPreferences(0).edit().putString("shared_source_scope",requested).apply();
+                bindFolderChoices();
+            });
+            return "ติ๊กไฟล์และโฟลเดอร์ที่ต้องการ แล้วกดตกลง";
+        });
+    }
+    private void chooseSharedLocation(){
+        if(busy)return;
+        final String[] keys={Environment.DIRECTORY_DOWNLOADS,Environment.DIRECTORY_DCIM,Environment.DIRECTORY_PICTURES,
+            Environment.DIRECTORY_DOCUMENTS,Environment.DIRECTORY_MOVIES,""};
+        final String[] names={"Download • ดาวน์โหลด","DCIM • กล้อง","Pictures • รูปภาพ","Documents • เอกสาร","Movies • วิดีโอ","ที่เก็บข้อมูลในเครื่อง"};
+        new AlertDialog.Builder(this).setTitle("ไปยังตำแหน่ง").setItems(names,(d,w)->switchSharedScope(keys[w]))
+            .setNeutralButton("ตัวเลือก Android",(d,w)->{
+                if(folderChecks.size()>0)new AlertDialog.Builder(this).setTitle("เปลี่ยนตัวเลือกไฟล์?")
+                    .setMessage("ช่องติ๊กหน้านี้จะถูกล้าง แต่รายการส่งที่ยืนยันไว้แล้วจะยังอยู่")
+                    .setPositiveButton("เปลี่ยน",(x,y)->openFolderPicker()).setNegativeButton("ยกเลิก",null).show();
+                else openFolderPicker();
+            }).setNegativeButton("ยกเลิก",null).show();
+    }
+    private void switchSharedScope(String key){
+        if(key.equals(sharedScopeKey)&&sourceTrail.size()==1)return;
+        if(folderChecks.size()>0)new AlertDialog.Builder(this).setTitle("เปลี่ยนตำแหน่ง?")
+            .setMessage("ช่องติ๊กปัจจุบันจะถูกล้าง แต่รายการส่งที่ยืนยันไว้แล้วจะยังอยู่ หากต้องการรวมหลายตำแหน่ง ให้กดตกลงก่อน แล้วเลือกตำแหน่งใหม่และกดเพิ่มในรายการเดิม")
+            .setPositiveButton("เปลี่ยน",(d,w)->loadSharedScope(key)).setNegativeButton("ยกเลิก",null).show();
+        else loadSharedScope(key);
+    }
+    private void clearSourceChecks(){folderChecks.clear();checkedKinds.clear();}
+    private boolean wholeStorage(){
+        return sharedPicker&&sharedScopeKey.isEmpty()&&sourceTrail.size()==1;
+    }
+    private void setSourceCheck(String path,boolean checked,DirectTransferStorage.Node node)throws IOException{
+        if(sharedPicker&&sharedScopeKey.isEmpty()&&path.isEmpty())throw new IOException("กรุณาเลือกเฉพาะไฟล์หรือโฟลเดอร์ ไม่เลือกทั้งเครื่อง");
+        folderChecks.set(path,checked);
+        checkedKinds.keySet().retainAll(new HashSet<>(folderChecks.paths()));
+        if(checked&&folderChecks.explicit(path))checkedKinds.put(path,node.dir);
     }
     private void openFolderPicker(){
         if(busy)return;
@@ -369,7 +455,8 @@ public final class DirectTransferActivity extends Activity {
     }
     private void loadSourceTree(Uri tree){
         if(busy)return;
-        sourceTree=tree;sourceTrail=new ArrayList<>();sourceFolders=new ArrayList<>();folderChecks.clear();
+        sharedPicker=false;sharedScope=null;
+        sourceTree=tree;sourceTrail=new ArrayList<>();sourceFolders=new ArrayList<>();clearSourceChecks();
         folderPickerShell();
         runJob(()->{
             DirectTransferStorage.Node rootNode=storage.treeRoot(tree);
@@ -383,6 +470,7 @@ public final class DirectTransferActivity extends Activity {
         });
     }
     private List<DirectTransferStorage.Node> readFolderChoices(DirectTransferStorage.Node node)throws IOException{
+        if(sharedPicker)return storage.sharedChildren(node.file);
         List<DirectTransferStorage.Node> result=new ArrayList<>();
         for(DirectTransferStorage.Node child:storage.children(node)){
             check();if(child.dir){validateName(child.name);result.add(child);}
@@ -406,7 +494,7 @@ public final class DirectTransferActivity extends Activity {
         runJob(()->{
             List<DirectTransferStorage.Node> dirs=readFolderChoices(folder);
             check();ui(()->{sourceFolders=dirs;bindFolderChoices();});
-            return dirs.isEmpty()?"ไม่มีโฟลเดอร์ย่อย • ติ๊กส่งทั้งโฟลเดอร์นี้ได้":"เลือกได้หลายโฟลเดอร์ • รวมไฟล์และโฟลเดอร์ย่อยทั้งหมด";
+            return dirs.isEmpty()?"โฟลเดอร์นี้ว่าง • ติ๊กส่งทั้งโฟลเดอร์นี้ได้":sharedPicker?"ติ๊กไฟล์และโฟลเดอร์ที่ต้องการ แล้วกดตกลง":"เลือกได้หลายโฟลเดอร์ • รวมไฟล์และโฟลเดอร์ย่อยทั้งหมด";
         });
     }
     private void sourceBack(){
@@ -415,16 +503,16 @@ public final class DirectTransferActivity extends Activity {
         else showMode(false);
     }
     private void openSourceChild(DirectTransferStorage.Node child){
-        if(busy)return;
+        if(busy||!child.dir)return;
         List<DirectTransferStorage.Node> path=new ArrayList<>(sourceTrail);path.add(child);loadSourceTrail(path);
     }
     private void folderPickerShell(){
         clearScreens();inFolderPicker=true;atHome=false;
         LinearLayout screen=new LinearLayout(this);screen.setOrientation(LinearLayout.VERTICAL);screen.setBackgroundColor(BG);applyInsets(screen,12,8,12,8);
-        TextView head=label("เลือกโฟลเดอร์ที่จะส่ง",23,TEXT);head.setTypeface(Typeface.DEFAULT_BOLD);screen.addView(head);
+        TextView head=label(sharedPicker?"เลือกไฟล์และโฟลเดอร์":"เลือกโฟลเดอร์ที่จะส่ง",23,TEXT);head.setTypeface(Typeface.DEFAULT_BOLD);screen.addView(head);
         LinearLayout top=new LinearLayout(this);
-        sourceUp=compact(top,"‹ ขึ้น",this::sourceBack,1,false);
-        compact(top,"เปลี่ยนโฟลเดอร์หลัก",this::chooseSourceLocation,2,false);
+        sourceUp=compact(top,"‹ ขึ้น",()->{if(sharedPicker&&sourceTrail.size()==1&&!sharedScopeKey.isEmpty())switchSharedScope("");else sourceBack();},1,false);
+        compact(top,sharedPicker?"ตำแหน่ง ▾":"เปลี่ยนโฟลเดอร์หลัก",sharedPicker?this::chooseSharedLocation:this::chooseSourceLocation,2,false);
         compact(top,"กลับหน้าส่ง",()->showMode(false),1,false);
         screen.addView(top,new LinearLayout.LayoutParams(-1,-2));
         sourcePathLabel=label("",14,CYAN);sourcePathLabel.setMaxLines(3);screen.addView(sourcePathLabel);
@@ -433,19 +521,20 @@ public final class DirectTransferActivity extends Activity {
         screen.addView(currentFolderCheck,new LinearLayout.LayoutParams(-1,-2));
         currentFolderCheck.setOnCheckedChangeListener((v,checked)->{
             if(updatingChecks||busy||sourceTrail.isEmpty())return;
-            try{folderChecks.set(relativeSourcePath(),checked);refreshFolderChecks();}catch(Exception e){error(e);refreshFolderChecks();}
+            try{setSourceCheck(relativeSourcePath(),checked,sourceTrail.get(sourceTrail.size()-1));refreshFolderChecks();}catch(Exception e){error(e);refreshFolderChecks();}
         });
         LinearLayout selectTools=new LinearLayout(this);
-        sourceSelectAll=compact(selectTools,"✓ เลือกทุกโฟลเดอร์ในหน้านี้",this::selectAllVisibleFolders,2,true);
-        sourceClear=compact(selectTools,"ล้างที่ติ๊ก",()->{folderChecks.clear();refreshFolderChecks();},1,false);
+        sourceSelectAll=compact(selectTools,sharedPicker?"✓ เลือกทั้งหมดในหน้านี้":"✓ เลือกทุกโฟลเดอร์ในหน้านี้",this::selectAllVisibleFolders,2,true);
+        sourceClear=compact(selectTools,"ล้างที่ติ๊ก",()->{clearSourceChecks();refreshFolderChecks();},1,false);
         screen.addView(selectTools,new LinearLayout.LayoutParams(-1,-2));
         sourceList=new ListView(this);sourceList.setDivider(new android.graphics.drawable.ColorDrawable(0xff22354a));sourceList.setDividerHeight(dp(1));
         screen.addView(sourceList,new LinearLayout.LayoutParams(-1,0,1));
         checkedLabel=label("",14,TEXT);checkedLabel.setMaxLines(5);screen.addView(checkedLabel);
         status=label("กำลังอ่านโฟลเดอร์…",13,MUTED);status.setMaxLines(3);screen.addView(status);
         LinearLayout bottom=new LinearLayout(this);
-        sourceApply=compact(bottom,"ใช้รายการที่ติ๊ก",()->applyFolderChecks(false),2,true);
+        sourceApply=compact(bottom,sharedPicker?"ตกลง • ใช้รายการที่ติ๊ก":"ใช้รายการที่ติ๊ก",()->applyFolderChecks(false),2,true);
         sourceAdd=compact(bottom,"เพิ่มในรายการเดิม",()->applyFolderChecks(true),2,false);
+        if(selected.isEmpty())sourceAdd.setVisibility(View.GONE);
         screen.addView(bottom,new LinearLayout.LayoutParams(-1,-2));
         setContentView(screen);bindFolderChoices();
     }
@@ -464,18 +553,21 @@ public final class DirectTransferActivity extends Activity {
                 row.setPadding(dp(4),dp(5),dp(4),dp(5));row.setMinimumHeight(dp(58));row.setBackgroundColor(CARD);
                 CheckBox box=new CheckBox(DirectTransferActivity.this);
                 boolean covered=folderChecks.covered(path);
-                box.setText("📁 "+child.name+(covered?"  • รวมแล้ว":folderChecks.partial(path)?"  • เลือกบางโฟลเดอร์ย่อย":""));
+                String icon=child.dir?"📁 ":child.isApk()?"APK • ":"📄 ";
+                box.setText(icon+child.name+(child.dir?"":child.size<0?"":"  • "+human(child.size))+(covered?"  • รวมแล้ว":folderChecks.partial(path)?"  • เลือกบางโฟลเดอร์ย่อย":""));
                 box.setTextColor(TEXT);box.setTextSize(17);box.setButtonTintList(android.content.res.ColorStateList.valueOf(CYAN));
                 box.setChecked(folderChecks.checked(path));box.setEnabled(!covered);
                 row.addView(box,new LinearLayout.LayoutParams(0,-2,1));
                 box.setOnCheckedChangeListener((v,checked)->{
                     if(busy){box.setOnCheckedChangeListener(null);box.setChecked(folderChecks.checked(path));return;}
-                    try{folderChecks.set(path,checked);}catch(Exception e){error(e);}
+                    try{setSourceCheck(path,checked,child);}catch(Exception e){error(e);}
                     refreshFolderChecks();
                 });
-                Button open=new Button(DirectTransferActivity.this);open.setText("เปิด ›");open.setAllCaps(false);open.setTextSize(15);
-                open.setTextColor(TEXT);open.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff294057));
-                open.setOnClickListener(v->openSourceChild(child));row.addView(open,new LinearLayout.LayoutParams(-2,-2));
+                if(child.dir){
+                    Button open=new Button(DirectTransferActivity.this);open.setText("เปิด ›");open.setAllCaps(false);open.setTextSize(15);
+                    open.setTextColor(TEXT);open.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xff294057));
+                    open.setOnClickListener(v->openSourceChild(child));row.addView(open,new LinearLayout.LayoutParams(-2,-2));
+                }
                 return row;
             }
         };
@@ -487,17 +579,21 @@ public final class DirectTransferActivity extends Activity {
         boolean loaded=!sourceTrail.isEmpty();
         String path=loaded?relativeSourcePath():"";
         if(loaded){
-            String base=sourceTrail.get(0).name;String current=sourceTrail.get(sourceTrail.size()-1).name;
+            String base=sharedPicker&&sharedScopeKey.isEmpty()?"ที่เก็บข้อมูลในเครื่อง":sourceTrail.get(0).name;
+            String current=sourceTrail.get(sourceTrail.size()-1).name;
             sourcePathLabel.setText("ตำแหน่ง: "+base+(path.isEmpty()?"":" / "+path.replace("/"," / ")));
             currentFolderCheck.setText("ส่งทั้งโฟลเดอร์นี้: "+current+(folderChecks.covered(path)?" (รวมแล้ว)":""));
             currentFolderCheck.setChecked(folderChecks.checked(path));
-            currentFolderCheck.setEnabled(!folderChecks.covered(path));
+            currentFolderCheck.setVisibility(wholeStorage()?View.GONE:View.VISIBLE);
+            currentFolderCheck.setEnabled(!wholeStorage()&&!folderChecks.covered(path));
         }else{
             sourcePathLabel.setText("ยังไม่พบโฟลเดอร์หลัก • สามารถเปลี่ยนตำแหน่งได้");
             currentFolderCheck.setText("ส่งทั้งโฟลเดอร์นี้");currentFolderCheck.setChecked(false);currentFolderCheck.setEnabled(false);
         }
         updatingChecks=false;
-        StringBuilder summary=new StringBuilder("ติ๊กแล้ว "+folderChecks.size()+" โฟลเดอร์");
+        int checkedDirs=0,checkedFiles=0;
+        for(String key:folderChecks.paths()){if(Boolean.FALSE.equals(checkedKinds.get(key)))checkedFiles++;else checkedDirs++;}
+        StringBuilder summary=new StringBuilder(sharedPicker?"เลือก "+checkedDirs+" โฟลเดอร์ • "+checkedFiles+" ไฟล์":"ติ๊กแล้ว "+folderChecks.size()+" โฟลเดอร์");
         if(loaded){
             int i=0;
             for(String selectedPath:folderChecks.paths()){
@@ -508,24 +604,27 @@ public final class DirectTransferActivity extends Activity {
         checkedLabel.setText(summary.toString());
         sourceApply.setEnabled(loaded&&folderChecks.size()>0&&!busy);
         sourceAdd.setEnabled(loaded&&folderChecks.size()>0&&!selected.isEmpty()&&!busy);
-        sourceSelectAll.setEnabled(loaded&&!sourceFolders.isEmpty()&&!folderChecks.checked(path)&&!busy);
+        sourceSelectAll.setVisibility(wholeStorage()?View.GONE:View.VISIBLE);
+        sourceSelectAll.setEnabled(loaded&&!wholeStorage()&&!sourceFolders.isEmpty()&&!folderChecks.checked(path)&&!busy);
         sourceClear.setEnabled(folderChecks.size()>0&&!busy);
         if(sourceAdapter!=null)sourceAdapter.notifyDataSetChanged();
     }
     private void selectAllVisibleFolders(){
-        if(busy||sourceTrail.isEmpty())return;
+        if(busy||sourceTrail.isEmpty()||wholeStorage())return;
         try{
-            for(DirectTransferStorage.Node node:sourceFolders)folderChecks.set(DirectTransferFolderPlan.childPath(relativeSourcePath(),node.name),true);
+            for(DirectTransferStorage.Node node:sourceFolders)setSourceCheck(DirectTransferFolderPlan.childPath(relativeSourcePath(),node.name),true,node);
         }catch(Exception e){error(e);}
         refreshFolderChecks();
     }
     private void applyFolderChecks(boolean append){
-        if(busy||sourceTree==null||sourceTrail.isEmpty()||folderChecks.size()==0){toast("กรุณาติ๊กโฟลเดอร์ก่อน");return;}
+        if(busy||(sharedPicker?sharedScope==null:sourceTree==null)||sourceTrail.isEmpty()||folderChecks.size()==0){toast("กรุณาติ๊กไฟล์หรือโฟลเดอร์ก่อน");return;}
+        final boolean direct=sharedPicker;final File scope=sharedScope;
         final Uri tree=sourceTree;final List<String> paths=folderChecks.paths();
+        final Map<String,Boolean> kinds=new HashMap<>(checkedKinds);
         final List<DirectTransferStorage.Item> old=append?new ArrayList<>(selected):Collections.emptyList();
         runJob(()->{
             report("กำลังตรวจสอบชื่อโฟลเดอร์ ไฟล์ และโฟลเดอร์ย่อยทั้งหมด…");
-            List<DirectTransferStorage.Item> scanned=storage.folders(tree,paths);
+            List<DirectTransferStorage.Item> scanned=direct?storage.sharedItems(scope,paths,kinds):storage.folders(tree,paths);
             LinkedHashMap<String,DirectTransferStorage.Item> merged=new LinkedHashMap<>();
             for(DirectTransferStorage.Item item:old)merged.put(item.entry.path,item);
             for(DirectTransferStorage.Item item:scanned){
@@ -540,7 +639,7 @@ public final class DirectTransferActivity extends Activity {
             List<DirectTransferStorage.Item> next=new ArrayList<>(merged.values());
             validateEntries(entries(next));check();
             selected.clear();selected.addAll(next);
-            ui(()->{folderChecks.clear();showMode(false);});
+            ui(()->{clearSourceChecks();showMode(false);});
             return "พร้อมส่งทั้งโฟลเดอร์และโฟลเดอร์ย่อย • "+next.size()+" รายการ";
         });
     }
@@ -557,6 +656,11 @@ public final class DirectTransferActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==SHARED_ACCESS){
+            if(DirectTransferStorage.sharedAccess())loadSharedScope(getPreferences(0).getString("shared_source_scope",Environment.DIRECTORY_DOWNLOADS));
+            else toast("ยังไม่ได้อนุญาต • ใช้ตัวเลือก Android สำรองได้");
+            return;
+        }
         if(result!=RESULT_OK||data==null)return;
         if(request==DEST||request==BROWSE_TREE||request==COPY_TREE){
             Uri u=data.getData();if(u==null)return;
@@ -700,6 +804,9 @@ public final class DirectTransferActivity extends Activity {
     }
     private void startSend(){
         if(selected.isEmpty()){toast("กรุณาเลือกไฟล์ก่อน");return;}
+        for(DirectTransferStorage.Item item:selected)if(item.sharedFile!=null&&!DirectTransferStorage.sharedAccess()){
+            toast("สิทธิ์เข้าถึงไฟล์ถูกยกเลิก • กรุณาอนุญาตใหม่หรือเลือกผ่าน Android");return;
+        }
         final ArrayList<DirectTransferStorage.Item> batch=new ArrayList<>(selected);
         runJob(()->sendBatch(batch));
     }
@@ -799,7 +906,7 @@ public final class DirectTransferActivity extends Activity {
                             check();Entry entry=item.entry;current=entry.path;int decision=in.readUnsignedByte();
                             if(decision==0){if(entry.directory)folders++;else skipped++;continue;}
                             if(decision!=1||entry.directory)throw new IOException("จอรถไม่สามารถเตรียมปลายทางได้");
-                            try(InputStream source=storage.open(item.uri)){sendFile(source,out,entry.size,this::bytes);}
+                            try(InputStream source=storage.open(item)){sendFile(source,out,entry.size,this::bytes);}
                             if(!in.readBoolean())throw new IOException("จอรถตรวจสอบหรือบันทึกไฟล์ไม่สำเร็จ: "+entry.path);
                             good++;report("ยืนยัน SHA-256 แล้ว: "+entry.path+"\nผ่าน "+good+" • ข้าม "+skipped);
                         }

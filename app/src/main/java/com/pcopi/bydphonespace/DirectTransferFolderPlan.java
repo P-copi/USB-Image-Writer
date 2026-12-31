@@ -43,6 +43,18 @@ final class DirectTransferFolderPlan {
         long size(N n);
         String mime(N n);
         List<N> children(N n)throws IOException;
+        default N child(N parent,String name)throws IOException{
+            N found=null;
+            for(N n:children(parent)){
+                if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
+                if(name.equals(name(n))){
+                    if(found!=null)throw new IOException("พบชื่อรายการซ้ำ: "+name);
+                    found=n;
+                }
+            }
+            if(found==null)throw new IOException("ไม่พบรายการที่เลือก หรือชื่อเปลี่ยน: "+name);
+            return found;
+        }
     }
     static final class Planned<N>{
         final Entry entry;final N node;
@@ -59,6 +71,12 @@ final class DirectTransferFolderPlan {
         validatePath(relative);return relative;
     }
     static <N> List<Planned<N>> build(Tree<N> tree,N root,Collection<String> checked)throws IOException{
+        return build(tree,root,checked,false);
+    }
+    static <N> List<Planned<N>> buildMixed(Tree<N> tree,N root,Collection<String> checked)throws IOException{
+        return build(tree,root,checked,true);
+    }
+    private static <N> List<Planned<N>> build(Tree<N> tree,N root,Collection<String> checked,boolean allowFiles)throws IOException{
         if(root==null||!tree.directory(root))throw new IOException("กรุณาเลือกโฟลเดอร์หลัก");
         validateName(tree.name(root));
         Selection normalized=new Selection();
@@ -72,7 +90,7 @@ final class DirectTransferFolderPlan {
                 N node=root;String prefix="";
                 String[] parts=path.split("/");
                 for(int i=0;i<parts.length;i++){
-                    node=b.findFolder(node,parts[i]);prefix=childPath(prefix,parts[i]);
+                    node=b.findChild(node,parts[i],!allowFiles||i+1<parts.length);prefix=childPath(prefix,parts[i]);
                     if(i+1<parts.length)b.add(node,prefix,true); // explicit ancestors, even when not selected themselves
                 }
                 b.walk(node,prefix);
@@ -92,16 +110,10 @@ final class DirectTransferFolderPlan {
         void check()throws IOException{
             if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
         }
-        N findFolder(N parent,String name)throws IOException{
-            check();N found=null;
-            for(N n:tree.children(parent)){
-                check();
-                if(name.equals(tree.name(n))){
-                    if(found!=null)throw new IOException("พบชื่อโฟลเดอร์ซ้ำ: "+name);
-                    found=n;
-                }
-            }
-            if(found==null||!tree.directory(found))throw new IOException("ไม่พบโฟลเดอร์ที่เลือก หรือชื่อเปลี่ยน: "+name);
+        N findChild(N parent,String name,boolean directoryRequired)throws IOException{
+            check();
+            N found=tree.child(parent,name);
+            if(found==null||(directoryRequired&&!tree.directory(found)))throw new IOException("ไม่พบโฟลเดอร์ที่เลือก หรือชื่อเปลี่ยน: "+name);
             return found;
         }
         void add(N n,String path,boolean sharedAncestor)throws IOException{

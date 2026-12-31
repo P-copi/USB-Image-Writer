@@ -19,8 +19,9 @@ final class DirectTransferStorage {
     private final ContentResolver resolver;
     DirectTransferStorage(Context c){resolver=c.getContentResolver();}
     static final class Item {
-        final DirectTransferProtocol.Entry entry; final Uri uri;
-        Item(DirectTransferProtocol.Entry e,Uri u){entry=e;uri=u;}
+        final DirectTransferProtocol.Entry entry; final Uri uri; final File sharedFile;
+        Item(DirectTransferProtocol.Entry e,Uri u){entry=e;uri=u;sharedFile=null;}
+        Item(DirectTransferProtocol.Entry e,File file){entry=e;uri=Uri.fromFile(file);sharedFile=file;}
     }
     static final class Node {
         final File file; final Uri uri; final String name,mime; final long size; final boolean dir;
@@ -143,6 +144,55 @@ final class DirectTransferStorage {
         return result;
     }
     List<Item> folder(Uri root)throws IOException{return folders(root,Collections.singletonList(""));}
+    static boolean sharedAccess(){return Build.VERSION.SDK_INT>=30&&Environment.isExternalStorageManager();}
+    DirectTransferSharedSource sharedSource()throws IOException{
+        if(!sharedAccess())throw new IOException("กรุณาอนุญาตการเข้าถึงไฟล์จากหน้าตั้งค่า Android");
+        return new DirectTransferSharedSource(Environment.getExternalStorageDirectory());
+    }
+    Node sharedNode(File file)throws IOException{
+        return sharedNode(sharedSource(),file);
+    }
+    private Node sharedNode(DirectTransferSharedSource source,File file)throws IOException{
+        File f=source.checked(file,true);boolean dir=f.isDirectory();
+        return new Node(f,Uri.fromFile(f),f.getName(),dir?DIR:mimeFor(f.getName()),dir?0:f.length(),dir);
+    }
+    List<Node> sharedChildren(File folder)throws IOException{
+        DirectTransferSharedSource source=sharedSource();List<Node> list=new ArrayList<>();
+        for(File file:source.children(folder,false))list.add(sharedNode(source,file));
+        return list;
+    }
+    List<Item> sharedItems(File folder,Collection<String> paths,Map<String,Boolean> kinds)throws IOException{
+        DirectTransferSharedSource source=sharedSource();
+        File scope=source.directory(folder);
+        for(String path:paths){
+            File actual=source.resolve(scope,path);
+            if(!Objects.equals(kinds.get(path),actual.isDirectory()))
+                throw new IOException("รายการที่เลือกมีการเปลี่ยนชนิด: "+path);
+        }
+        DirectTransferFolderPlan.Tree<File> tree=new DirectTransferFolderPlan.Tree<File>(){
+            public String name(File f){return f.getName();}
+            public boolean directory(File f){return f.isDirectory();}
+            public String id(File f){return f.getAbsolutePath();}
+            public long size(File f){return f.length();}
+            public String mime(File f){return directory(f)?DIR:mimeFor(f.getName());}
+            public List<File> children(File f)throws IOException{
+                if(!sharedAccess())throw new IOException("สิทธิ์อ่านไฟล์ถูกยกเลิก");
+                return source.children(f,true);
+            }
+            public File child(File f,String name)throws IOException{return source.child(f,name);}
+        };
+        List<Item> result=new ArrayList<>();
+        for(DirectTransferFolderPlan.Planned<File> item:DirectTransferFolderPlan.buildMixed(tree,scope,paths)){
+            // Validate again when materializing the manifest.
+            source.checked(item.node,false);
+            result.add(new Item(item.entry,item.node));
+        }
+        return result;
+    }
+    InputStream open(Item item)throws IOException{
+        if(item.sharedFile!=null)return sharedSource().open(item.sharedFile);
+        return open(item.uri);
+    }
     InputStream open(Uri uri)throws IOException {
         InputStream in=resolver.openInputStream(uri);
         if(in==null)throw new IOException("เปิดอ่านไฟล์ไม่ได้");
