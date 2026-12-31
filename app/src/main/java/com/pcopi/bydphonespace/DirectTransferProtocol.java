@@ -6,7 +6,6 @@ import java.util.*;
 
 /** Versioned, bounded streaming protocol. Never interpret a remote name as an absolute path. */
 final class DirectTransferProtocol {
-    static final String MAGIC = "BYD-FILE-1";
     static final int PORT = 8795, MAX_FILES = 10000, CHUNK = 65536;
     static final long MAX_FILE = 8L * 1024 * 1024 * 1024, MAX_TOTAL = 64L * 1024 * 1024 * 1024;
     static final class Entry {

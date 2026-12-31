@@ -10,7 +10,6 @@ import android.view.*;
 import android.widget.*;
 import java.io.*;
 import java.net.*;
-import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
 import javax.net.ssl.*;
@@ -26,9 +25,7 @@ public final class DirectTransferActivity extends Activity {
     private Uri destination;
     private TextView selection,destinationLabel,status,explorerPath;
     private ProgressBar progress;
-    private EditText host,code,pin;
     private LinearLayout body,explorerList;
-    private Spinner bindAddress;
     private final List<Button> actions=new ArrayList<>();
     private volatile boolean busy,cancelled;
     private volatile Socket activeSocket;
@@ -38,7 +35,6 @@ public final class DirectTransferActivity extends Activity {
     private volatile Thread taskThread;
     private boolean atHome;
     private AlertDialog confirmDialog;
-    private boolean receiverMode;
     private long transferred,total,updateAt;
     private String current="";
     private int good,skipped,folders;
@@ -69,6 +65,15 @@ public final class DirectTransferActivity extends Activity {
         b.setOnClickListener(v->click.run());
         body.addView(b,new LinearLayout.LayoutParams(-1,-2));if(lock)actions.add(b);return b;
     }
+    private Button primary(String name,Runnable click,boolean lock){
+        Button b=button(name,click,lock);
+        b.setTextSize(19);b.setMinHeight(dp(62));
+        b.setTextColor(0xff07101b);
+        b.setBackgroundTintList(new android.content.res.ColorStateList(
+            new int[][]{new int[]{-android.R.attr.state_enabled},new int[]{}},
+            new int[]{0xff718096,CYAN}));
+        return b;
+    }
     private void layout(){
         actions.clear();status=null;progress=null;explorerList=null;
         ScrollView scroll=new ScrollView(this);scroll.setBackgroundColor(BG);scroll.setFillViewport(true);
@@ -82,19 +87,16 @@ public final class DirectTransferActivity extends Activity {
     }
     private void home(){
         layout();atHome=true;title("ส่งไฟล์ผ่าน Wi-Fi");
-        body.addView(label("BYD Phone Space V0.7.5 • Direct Transfer",14,CYAN));
+        body.addView(label("BYD Phone Space V0.7.6 • จับคู่อัตโนมัติ",14,CYAN));
         body.addView(label("เปิด Hotspot ที่มือถือ แล้วเชื่อม Wi-Fi จากจอรถ ใช้แอปเดียวกันทั้งสองเครื่อง ควรจอดรถก่อนใช้งาน",16,MUTED));
-        button("ส่งจากมือถือ",()->showMode(false),false);
-        button("รับที่จอรถ",()->showMode(true),false);
+        primary("ส่งจากมือถือ",()->showMode(false),false);
+        primary("รับที่จอรถ",()->showMode(true),false);
         button("Explorer • ดูไฟล์ที่รับ",()->showExplorer(root,new ArrayList<>()),false);
         button("กลับเมนูหลัก",this::finish,false);
     }
-    private EditText edit(String hint,String initial){
-        EditText e=new EditText(this);e.setSingleLine(true);e.setTextColor(TEXT);e.setHintTextColor(MUTED);e.setHint(hint);e.setText(initial);body.addView(e);return e;
-    }
     private void showMode(boolean receive){
-        receiverMode=receive;layout();atHome=false;title(receive?"รับไฟล์ที่จอรถ":"ส่งไฟล์จากมือถือ");
-        body.addView(label(receive?"เชื่อม Hotspot ของมือถือก่อน แล้วกรอก IP / รหัสที่แสดงบนมือถือ":"เลือกไฟล์หรือโฟลเดอร์ แล้วเปิดรอรับการเชื่อมต่อจากรถ",15,MUTED));
+        layout();atHome=false;title(receive?"รับไฟล์ที่จอรถ":"ส่งไฟล์จากมือถือ");
+        body.addView(label(receive?"เชื่อม Hotspot ของมือถือ แล้วกดค้นหามือถืออัตโนมัติ ไม่ต้องกรอก IP หรือรหัส":"เลือกไฟล์หรือโฟลเดอร์ แล้วกดพร้อมส่ง จากนั้นค้นหาจากจอรถ",15,MUTED));
         if(receive){
             destinationLabel=label(destinationText(),15,TEXT);body.addView(destinationLabel);
             button("เลือกโฟลเดอร์ปลายทาง",()->pickTree(DEST,true),true);
@@ -102,25 +104,18 @@ public final class DirectTransferActivity extends Activity {
                 try{root=defaultRoot();destination=null;getPreferences(0).edit().remove("destination").apply();destinationLabel.setText(destinationText());}
                 catch(Exception e){error(e);}
             },true);
-            host=edit("IP ของมือถือ",wifiGateway());
-            host.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
-            body.addView(label("พอร์ต "+PORT+" • IP สามารถดูจากหน้าส่งบนมือถือ",13,MUTED));
-            code=edit("รหัส TLS 16 ตัว (A–F / 0–9)","");
-            code.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
-            pin=edit("PIN 6 หลัก","");pin.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-            button("เชื่อมต่อและรับไฟล์",this::startReceive,true);
+            primary("ค้นหามือถืออัตโนมัติ",()->startReceive(null),true);
+            body.addView(label("เมื่อพบมือถือ ให้ตรวจว่ารหัส 6 หลักตรงกันทั้งสองหน้าจอ แล้วกดตรงกัน ไม่ต้องพิมพ์รหัส",14,CYAN));
+            button("เชื่อมต่อด้วย IP เอง (สำรอง)",this::manualReceive,true);
             button("Explorer • ดูไฟล์ที่รับ",()->showExplorer(root,new ArrayList<>()),true);
         }else{
             selection=label(summary(),15,TEXT);body.addView(selection);
             button("เลือกไฟล์ / รูป / APK (หลายไฟล์)",this::pickFiles,true);
             button("เลือกทั้งโฟลเดอร์ (รวมโฟลเดอร์ย่อย)",()->pickTree(SOURCE,false),true);
             button("ล้างรายการที่เลือก",()->{selected.clear();selection.setText(summary());},true);
-            body.addView(label("IP ที่ใช้เชื่อมต่อ",14,MUTED));
-            List<String> addresses=localAddresses();
-            addresses.add(0,"อัตโนมัติ (IP Gateway ของรถ)");
-            bindAddress=new Spinner(this);ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,addresses);
-            bindAddress.setAdapter(adapter);body.addView(bindAddress);
-            button("เริ่มส่ง • แสดงรหัสจับคู่",this::startSend,true);
+            primary("พร้อมส่ง • รอจอรถค้นหา",this::startSend,true);
+            body.addView(label("ไม่ต้องเลือก IP • รอรหัสยืนยันที่แสดงบนทั้งสองเครื่อง",14,CYAN));
+            button("ดู IP สำหรับกรณีค้นหาไม่พบ",this::showAddresses,false);
         }
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(1000);body.addView(progress);
         status=label("พร้อม",16,TEXT);body.addView(status);
@@ -205,42 +200,102 @@ public final class DirectTransferActivity extends Activity {
         return a;
     }
     private static boolean privateV4(InetAddress address){return address instanceof Inet4Address&&address.isSiteLocalAddress();}
-    private Network wifiNetwork(){
+    private static final class Endpoint{
+        final Network network;final String ip;
+        Endpoint(Network n,String i){network=n;ip=i;}
+    }
+    private List<Endpoint> wifiEndpoints(String manual){
+        List<Endpoint> endpoints=new ArrayList<>();
+        List<Network> wifiNetworks=new ArrayList<>();
         try{
             ConnectivityManager cm=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
-            for(Network n:cm.getAllNetworks()){
-                NetworkCapabilities c=cm.getNetworkCapabilities(n);
-                if(c!=null&&c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)&&!c.hasTransport(NetworkCapabilities.TRANSPORT_VPN))return n;
+            for(Network network:cm.getAllNetworks()){
+                NetworkCapabilities caps=cm.getNetworkCapabilities(network);
+                if(caps==null||!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)||caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))continue;
+                wifiNetworks.add(network);
+                if(manual!=null){endpoints.add(new Endpoint(network,manual));continue;}
+                LinkProperties props=cm.getLinkProperties(network);
+                if(props!=null)for(RouteInfo route:props.getRoutes()){
+                    if(route.isDefaultRoute()&&privateV4(route.getGateway()))
+                        addEndpoint(endpoints,network,route.getGateway().getHostAddress());
+                }
             }
         }catch(Exception ignored){}
-        return null;
+        // Older BYD builds may expose DHCP only, rather than ConnectivityManager routes.
+        if(manual==null){
+            try{
+                android.net.wifi.WifiManager wm=(android.net.wifi.WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
+                android.net.DhcpInfo info=wm==null?null:wm.getDhcpInfo();
+                if(wm!=null&&wm.isWifiEnabled()&&info!=null&&info.gateway!=0){
+                    int g=info.gateway;
+                    String ip=(g&255)+"."+((g>>>8)&255)+"."+((g>>>16)&255)+"."+((g>>>24)&255);
+                    if(privateV4(InetAddress.getByName(ip))){
+                        for(Network w:wifiNetworks)addEndpoint(endpoints,w,ip);
+                        if(wifiNetworks.isEmpty())addEndpoint(endpoints,null,ip);
+                    }
+                }
+            }catch(Exception ignored){}
+        }else if(wifiNetworks.isEmpty()){
+            addEndpoint(endpoints,null,manual);
+        }
+        return endpoints;
     }
-    private String wifiGateway(){
-        try{
-            ConnectivityManager cm=(ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);Network wifi=wifiNetwork();
-            if(wifi!=null){
-                LinkProperties props=cm.getLinkProperties(wifi);
-                if(props!=null)for(RouteInfo route:props.getRoutes())
-                    if(route.isDefaultRoute()&&privateV4(route.getGateway()))return route.getGateway().getHostAddress();
-            }
-        }catch(Exception ignored){}
-        return "";
+    private static void addEndpoint(List<Endpoint> endpoints,Network network,String ip){
+        for(Endpoint e:endpoints)if(Objects.equals(network,e.network)&&ip.equals(e.ip))return;
+        endpoints.add(new Endpoint(network,ip));
+    }
+    private void showAddresses(){
+        List<String> addresses=localAddresses();
+        new AlertDialog.Builder(this).setTitle("IP สำหรับวิเคราะห์การเชื่อมต่อ")
+            .setMessage(addresses.isEmpty()?"ระบบไม่แสดง IP ของ Hotspot ให้ใช้ Gateway อัตโนมัติบนจอรถ":String.join("\n",addresses)+"\n\nอาจมี IP ของมือถือ/เครือข่ายหลายตัว ไม่ใช่ทุกตัวที่เป็น Hotspot")
+            .setPositiveButton("ปิด",null).show();
+    }
+    private void manualReceive(){
+        if(busy)return;
+        EditText ip=new EditText(this);ip.setSingleLine(true);ip.setHint("IP ของมือถือ เช่น 192.168.43.1");
+        ip.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        List<Endpoint> known=wifiEndpoints(null);if(!known.isEmpty())ip.setText(known.get(0).ip);
+        new AlertDialog.Builder(this).setTitle("เชื่อมต่อด้วย IP (กรณีสำรอง)").setView(ip)
+            .setPositiveButton("เชื่อมต่อ",(d,w)->{
+                String value=ip.getText().toString().trim();
+                try{
+                    if(!value.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")||!privateV4(InetAddress.getByName(value)))
+                        throw new IOException("กรุณากรอก IPv4 ของ Hotspot");
+                    startReceive(value);
+                }catch(Exception e){error(e);}
+            }).setNegativeButton("ยกเลิก",null).show();
     }
     private void startSend(){
         if(selected.isEmpty()){toast("กรุณาเลือกไฟล์ก่อน");return;}
         final ArrayList<DirectTransferStorage.Item> batch=new ArrayList<>(selected);
-        final Object address=bindAddress.getSelectedItem();
-        final String ip=address==null?"":address.toString();
-        runJob(()->sendBatch(batch,ip));
+        runJob(()->sendBatch(batch));
     }
-    private void startReceive(){
+    private void startReceive(String manual){
         if(root==null){toast("กรุณาเลือกโฟลเดอร์ปลายทาง");return;}
         final DirectTransferStorage.Node target=root;
-        String ip=host.getText().toString().trim(),fingerprint=code.getText().toString().trim().replace("-","").replace(" ","").toUpperCase(Locale.ROOT),secret=pin.getText().toString().trim();
-        if(!ip.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")||!fingerprint.matches("[0-9A-F]{16}")||!secret.matches("[0-9]{6}")){
-            toast("กรุณากรอก IP, รหัส TLS 16 ตัว และ PIN 6 หลักให้ครบ");return;
+        runJob(()->receiveBatch(target,manual));
+    }
+    private Socket connectPhone(String manual)throws Exception{
+        List<Endpoint> endpoints=wifiEndpoints(manual);
+        if(endpoints.isEmpty())throw new IOException("ไม่พบ Gateway ของ Wi-Fi • ตรวจว่าจอรถเชื่อม Hotspot แล้วจึงลองใหม่ (หรือใช้ IP สำรอง)");
+        String last="";
+        for(Endpoint endpoint:endpoints){
+            check();InetAddress address=InetAddress.getByName(endpoint.ip);
+            if(!privateV4(address))continue;
+            report("กำลังค้นหามือถือผ่าน Wi-Fi: "+endpoint.ip);
+            Socket raw=null;
+            try{
+                raw=endpoint.network==null?new Socket():endpoint.network.getSocketFactory().createSocket();
+                activeSocket=raw;check();raw.connect(new InetSocketAddress(address,PORT),5500);
+                if(!privateV4(raw.getLocalAddress()))throw new IOException("ไม่ได้เชื่อมผ่านเครือข่ายส่วนตัว");
+                raw.setSoTimeout(15000);return raw;
+            }catch(Exception e){
+                last=endpoint.ip+" • "+describe(e);
+                if(raw!=null)try{raw.close();}catch(Exception ignored){}
+                activeSocket=null;check();
+            }
         }
-        runJob(()->receiveBatch(target,ip,fingerprint,secret));
+        throw new IOException("ค้นหามือถือไม่สำเร็จ • ให้มือถือกดพร้อมส่งและตรวจ Hotspot\n"+last);
     }
     private interface Job{String go()throws Exception;}
     private void runJob(Job job){
@@ -266,30 +321,37 @@ public final class DirectTransferActivity extends Activity {
             });
         });
     }
-    private String sendBatch(List<DirectTransferStorage.Item> batch,String ip)throws Exception{
+    private String sendBatch(List<DirectTransferStorage.Item> batch)throws Exception{
         List<Entry> manifest=entries(batch);validateEntries(manifest);setTotal(manifest);
+        report("กำลังเปิดการเชื่อมต่อที่เข้ารหัส...");
         try(DirectTransferTls tls=new DirectTransferTls()){
             try(SSLServerSocket server=(SSLServerSocket)tls.context.getServerSocketFactory().createServerSocket()){
-                activeServer=server;server.setReuseAddress(true);server.setEnabledProtocols(DirectTransferTls.protocols(server.getSupportedProtocols()));
-                InetAddress bind=ip.startsWith("อัตโนมัติ")?null:InetAddress.getByName(ip);
-                if(bind!=null&&!privateV4(bind))throw new IOException("เลือก IP เครือข่ายส่วนตัวเท่านั้น");
-                check();server.bind(new InetSocketAddress(bind,PORT),1);server.setSoTimeout(1000);
-                report("รอจอรถเชื่อมต่อ (ไม่เกิน 10 นาที)\nIP: "+(bind==null?"ใช้ IP Gateway บนจอรถ":ip)+"\nพอร์ต: "+PORT+"\nรหัส TLS: "+tls.fingerprint+"\nPIN: "+tls.pin+"\nห้ามส่งรหัสให้ผู้อื่น");
-                long deadline=SystemClock.elapsedRealtime()+600000;int attempts=0;
+                activeServer=server;server.setReuseAddress(true);
+                server.setEnabledProtocols(DirectTransferTls.protocols(server.getSupportedProtocols()));
+                server.setEnabledCipherSuites(DirectTransferTls.ciphers(server.getSupportedCipherSuites()));
+                // All IPv4 interfaces, but accept only private addresses, only while user is sending.
+                check();server.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"),PORT),1);server.setSoTimeout(1000);
+                report("พร้อมส่ง • รอจอรถกดค้นหามือถืออัตโนมัติ\nเมื่อพบ ให้ตรวจว่ารหัสบนสองหน้าจอตรงกัน (รอได้ 10 นาที)");
+                long deadline=SystemClock.elapsedRealtime()+600000;int attempts=0;String last="";
                 while(SystemClock.elapsedRealtime()<deadline&&attempts<5){
                     check();SSLSocket peer;
                     try{peer=(SSLSocket)server.accept();}catch(SocketTimeoutException timeout){continue;}
-                    activeSocket=peer;
+                    activeSocket=peer;String stage="ตรวจเครือข่าย";
                     try(SSLSocket s=peer){
-                        if(!privateV4(s.getInetAddress())||!privateV4(s.getLocalAddress()))continue;
-                        s.setSoTimeout(15000);s.setEnabledProtocols(DirectTransferTls.protocols(s.getSupportedProtocols()));s.startHandshake();
+                        if(!privateV4(s.getInetAddress())||!privateV4(s.getLocalAddress()))throw new IOException("ไม่ใช่เครือข่ายส่วนตัว");
+                        stage="เปิด TLS";
+                        s.setSoTimeout(15000);s.setEnabledProtocols(DirectTransferTls.protocols(s.getSupportedProtocols()));
+                        s.setEnabledCipherSuites(DirectTransferTls.ciphers(s.getSupportedCipherSuites()));s.startHandshake();
                         DataInputStream in=new DataInputStream(new BufferedInputStream(s.getInputStream()));
                         DataOutputStream out=new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
-                        boolean auth=MAGIC.equals(in.readUTF())&&MessageDigest.isEqual(tls.pin.getBytes(java.nio.charset.StandardCharsets.US_ASCII),in.readUTF().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-                        out.writeBoolean(auth);out.flush();
-                        if(!auth){attempts++;continue;}
-                        // Pairing succeeded: close the listener and transfer to this one peer only.
-                        server.close();s.setSoTimeout(120000);
+                        stage="จับคู่";
+                        String number=DirectTransferPairing.server(in,out,tls.certificateHash);
+                        s.setSoTimeout(120000);
+                        boolean local=confirmPair(number,"จอรถ");
+                        if(!DirectTransferPairing.bothConfirmed(in,out,local))
+                            return "ยกเลิกการจับคู่ • ยังไม่ได้ส่งข้อมูล";
+                        // No file details disclosed before both devices explicitly approve.
+                        server.close();report("จับคู่สำเร็จ • รอจอรถยืนยันรายการไฟล์");
                         writeManifest(out,manifest);
                         if(!in.readBoolean())return "จอรถยกเลิกการรับไฟล์";
                         for(DirectTransferStorage.Item item:batch){
@@ -304,28 +366,34 @@ public final class DirectTransferActivity extends Activity {
                         return finishText();
                     }catch(Exception e){
                         if(server.isClosed()||cancelled)throw e;
-                        attempts++;
-                        // Failed handshake/authentication does not reveal files.
+                        attempts++;last=stage+": "+describe(e);
+                        report("จับคู่ยังไม่สำเร็จ ("+attempts+"/5) • "+last+"\nให้จอรถลองค้นหาอีกครั้ง");
                     }finally{activeSocket=null;}
                 }
-                throw new IOException(attempts>=5?"จับคู่ไม่สำเร็จ 5 ครั้ง":"หมดเวลารอการเชื่อมต่อ");
+                throw new IOException((attempts>=5?"จับคู่ไม่สำเร็จ 5 ครั้ง":"หมดเวลารอการเชื่อมต่อ")+(last.isEmpty()?"":"\nสาเหตุล่าสุด: "+last));
             }
         }
     }
-    private String receiveBatch(DirectTransferStorage.Node root,String ip,String fingerprint,String secret)throws Exception{
-        InetAddress address=InetAddress.getByName(ip);
-        if(!privateV4(address))throw new IOException("IP ต้องอยู่ในเครือข่ายส่วนตัว");
-        Network wifi=wifiNetwork();Socket raw=wifi==null?new Socket():wifi.getSocketFactory().createSocket();
-        activeSocket=raw;check();
+    private String receiveBatch(DirectTransferStorage.Node root,String manual)throws Exception{
+        Socket raw=connectPhone(manual);activeSocket=raw;check();
+        String phase="เปิด TLS";
         try(Socket socket=raw){
-            socket.connect(new InetSocketAddress(address,PORT),15000);socket.setSoTimeout(15000);
-            SSLContext context=DirectTransferTls.client(fingerprint);
+            SSLContext context=DirectTransferTls.client();
+            String ip=socket.getInetAddress().getHostAddress();
+            report("พบมือถือ "+ip+" • กำลังเข้ารหัสการเชื่อมต่อ");
             try(SSLSocket s=(SSLSocket)context.getSocketFactory().createSocket(socket,ip,PORT,true)){
-                activeSocket=s;s.setEnabledProtocols(DirectTransferTls.protocols(s.getSupportedProtocols()));s.setSoTimeout(120000);s.startHandshake();check();
+                activeSocket=s;s.setEnabledProtocols(DirectTransferTls.protocols(s.getSupportedProtocols()));
+                s.setEnabledCipherSuites(DirectTransferTls.ciphers(s.getSupportedCipherSuites()));
+                s.setSoTimeout(15000);s.startHandshake();check();
                 DataOutputStream out=new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
                 DataInputStream in=new DataInputStream(new BufferedInputStream(s.getInputStream()));
-                out.writeUTF(MAGIC);out.writeUTF(secret);out.flush();
-                if(!in.readBoolean())throw new IOException("PIN ไม่ถูกต้อง");
+                phase="จับคู่";
+                String number=DirectTransferPairing.client(in,out,DirectTransferTls.peerCertificateHash(s));
+                s.setSoTimeout(120000);
+                boolean local=confirmPair(number,"มือถือ");
+                if(!DirectTransferPairing.bothConfirmed(in,out,local))
+                    return "ยกเลิกการจับคู่ • ยังไม่ได้รับข้อมูล";
+                phase="รับไฟล์";report("จับคู่สำเร็จ • กำลังอ่านรายการไฟล์");
                 List<Entry> manifest=readManifest(in);setTotal(manifest);
                 boolean approved=confirm(manifest);out.writeBoolean(approved);out.flush();
                 if(!approved)return "ยกเลิกโดยยังไม่ได้รับไฟล์";
@@ -351,7 +419,34 @@ public final class DirectTransferActivity extends Activity {
                 }
                 out.writeBoolean(true);out.flush();return finishText();
             }
+        }catch(Exception e){
+            if(cancelled)throw e;
+            throw new IOException(phase+": "+describe(e),e);
         }
+    }
+    private boolean confirmPair(String number,String other)throws InterruptedException{
+        report("รหัสจับคู่: "+number+"\nตรวจว่าตรงกับ"+other+" แล้วกดตรงกันทั้งสองเครื่อง");
+        CountDownLatch latch=new CountDownLatch(1);confirmation=latch;accepted=false;
+        ui(()->{
+            if(cancelled){latch.countDown();return;}
+            LinearLayout content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);
+            content.setPadding(dp(24),dp(10),dp(24),dp(8));
+            TextView numberView=new TextView(this);numberView.setText(number);numberView.setTextSize(40);
+            numberView.setGravity(Gravity.CENTER);numberView.setTypeface(Typeface.DEFAULT_BOLD);
+            numberView.setTextColor(0xff13804f);content.addView(numberView);
+            TextView hint=new TextView(this);hint.setText("เปรียบเทียบกับรหัสบน"+other+"\nกดตรงกันเฉพาะเมื่อเลขทั้ง 6 หลักเหมือนกัน");
+            hint.setTextSize(17);hint.setGravity(Gravity.CENTER);content.addView(hint);
+            confirmDialog=new AlertDialog.Builder(this).setTitle("ยืนยันการจับคู่").setView(content)
+                .setPositiveButton("ตรงกัน",(d,w)->{accepted=true;latch.countDown();})
+                .setNegativeButton("ไม่ตรงกัน / ยกเลิก",(d,w)->latch.countDown())
+                .setOnCancelListener(d->latch.countDown()).show();
+        });
+        boolean completed=latch.await(90,TimeUnit.SECONDS);
+        ui(()->{if(confirmDialog!=null){confirmDialog.dismiss();confirmDialog=null;}});
+        confirmation=null;
+        boolean ok=completed&&accepted&&!cancelled;
+        if(ok)report("ยืนยันแล้ว • รอ"+other+"กดตรงกัน");
+        return ok;
     }
     private boolean confirm(List<Entry> manifest)throws InterruptedException{
         int files=0,dirs=0;StringBuilder preview=new StringBuilder();
@@ -471,7 +566,7 @@ public final class DirectTransferActivity extends Activity {
     private void report(String s){ui(()->{if(status!=null)status.setText(s);});}
     private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     private void error(Exception e){toast(describe(e));}
-    private String describe(Exception e){return e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();}
+    private String describe(Exception e){String message=e.getMessage();return e.getClass().getSimpleName()+(message==null||message.isEmpty()?"":": "+message);}
     @Override public void onBackPressed(){if(busy){cancel();return;}if(atHome)finish();else home();}
     @Override protected void onStop(){super.onStop();if(busy)cancel();}
     @Override protected void onDestroy(){cancel();worker.shutdownNow();super.onDestroy();}
