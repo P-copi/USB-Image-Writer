@@ -19,7 +19,7 @@ public class ZoomImageView extends ImageView {
     private float lastX, lastY;
     private float downX, downY;
     private long downTime;
-    private boolean dragging;
+    private boolean dragging,multiTouch;
     private SwipeListener swipeListener;
 
     public ZoomImageView(Context context) { this(context, null); }
@@ -35,7 +35,7 @@ public class ZoomImageView extends ImageView {
                 if (next > 5f) factor = 5f / scale;
                 scale *= factor;
                 matrix.postScale(factor, factor, detector.getFocusX(), detector.getFocusY());
-                setImageMatrix(matrix);
+                constrain();
                 return true;
             }
         });
@@ -47,6 +47,23 @@ public class ZoomImageView extends ImageView {
 
     public boolean isZoomed() {
         return scale > 1.04f;
+    }
+
+    public void zoomBy(float factor) {
+        if(getDrawable()==null||factor<=0)return;
+        float next=Math.max(1f,Math.min(5f,scale*factor));
+        if(next<=1.001f){resetZoom();return;}
+        matrix.postScale(next/scale,next/scale,getWidth()/2f,getHeight()/2f);
+        scale=next;constrain();
+    }
+
+    private void constrain() {
+        if(getDrawable()==null||getWidth()==0||getHeight()==0)return;
+        android.graphics.RectF r=new android.graphics.RectF(0,0,getDrawable().getIntrinsicWidth(),getDrawable().getIntrinsicHeight());
+        matrix.mapRect(r);
+        float dx=r.width()<=getWidth()?(getWidth()-r.width())/2f-r.left:r.left>0?-r.left:r.right<getWidth()?getWidth()-r.right:0;
+        float dy=r.height()<=getHeight()?(getHeight()-r.height())/2f-r.top:r.top>0?-r.top:r.bottom<getHeight()?getHeight()-r.bottom:0;
+        matrix.postTranslate(dx,dy);setImageMatrix(matrix);
     }
 
     public void resetZoom() {
@@ -82,22 +99,28 @@ public class ZoomImageView extends ImageView {
                 downX = lastX = event.getX();
                 downY = lastY = event.getY();
                 downTime = System.currentTimeMillis();
-                dragging = true;
+                dragging = true;multiTouch=false;
                 return true;
 
+            case MotionEvent.ACTION_POINTER_DOWN:
+                multiTouch=true;return true;
+            case MotionEvent.ACTION_POINTER_UP:
+                int remaining=event.getActionIndex()==0?1:0;
+                if(remaining<event.getPointerCount()){lastX=event.getX(remaining);lastY=event.getY(remaining);}
+                return true;
             case MotionEvent.ACTION_MOVE:
                 if (dragging && !scaleDetector.isInProgress() && scale > 1.04f) {
                     float dx = event.getX() - lastX;
                     float dy = event.getY() - lastY;
                     matrix.postTranslate(dx, dy);
-                    setImageMatrix(matrix);
+                    constrain();
                 }
                 lastX = event.getX();
                 lastY = event.getY();
                 return true;
 
             case MotionEvent.ACTION_UP:
-                if (!scaleDetector.isInProgress() && scale <= 1.04f && swipeListener != null) {
+                if (!multiTouch && !scaleDetector.isInProgress() && scale <= 1.04f && swipeListener != null) {
                     float dx = event.getX() - downX;
                     float dy = event.getY() - downY;
                     long elapsed = Math.max(1, System.currentTimeMillis() - downTime);

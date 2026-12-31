@@ -70,11 +70,47 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
         DirectTransferStorage.Node node=nodes.get(position);h.name.setText(node.name);
         h.details.setText(node.dir?"โฟลเดอร์":(node.isApk()?"APK  •  ":"")+(node.size<0?"ไม่ทราบขนาด":String.format(Locale.ROOT,"%.2f MB",node.size/1048576.0)));
         h.image.setImageDrawable(null);h.icon.setVisibility(View.VISIBLE);
+        h.icon.setTextSize(36);h.icon.setGravity(Gravity.CENTER);h.icon.setPadding(0,0,0,0);
         h.icon.setText(node.dir?"📁":node.isApk()?"APK":node.isImage()?"…":"FILE");
         h.icon.setTextColor(node.isApk()?0xff77e6a4:0xff9bcde9);
         final String key=key(node);
         h.key=key;
-        if(node.isImage()&&!closed){
+        if(node.dir&&!closed){
+            final Holder target=h;
+            try{
+                h.future=thumbnails.submit(()->{
+                    if(closed||Thread.currentThread().isInterrupted())return;
+                    try{
+                        int pictures=0,folders=0,files=0;DirectTransferStorage.Node cover=null;
+                        for(DirectTransferStorage.Node child:storage.children(node)){
+                            if(child.dir)folders++;
+                            else if(child.isImage()){pictures++;if(cover==null)cover=child;}
+                            else files++;
+                        }
+                        String details=folders+" โฟลเดอร์ • "+pictures+" รูป"+(files==0?"":" • "+files+" ไฟล์");
+                        if(closed||Thread.currentThread().isInterrupted())return;
+                        target.image.post(()->{if(!closed&&key.equals(target.key))target.details.setText(details);});
+                        if(cover!=null){
+                            String coverKey=key(cover);Bitmap bmp=cache.get(coverKey);
+                            if(bmp==null){
+                                bmp=decode(storage,cover,340);
+                                if(closed||Thread.currentThread().isInterrupted()){bmp.recycle();return;}
+                                cache.put(coverKey,bmp);
+                            }
+                            final Bitmap result=bmp;
+                            target.image.post(()->{
+                                if(closed||!key.equals(target.key))return;
+                                target.image.setImageBitmap(result);
+                                // Keep a folder marker visible so cover tiles don't look like photos.
+                                target.icon.setText("📁");target.icon.setTextSize(22);
+                                target.icon.setGravity(Gravity.TOP|Gravity.LEFT);
+                                target.icon.setPadding(dp(context,6),dp(context,3),0,0);
+                            });
+                        }
+                    }catch(Exception|OutOfMemoryError ignored){}
+                });
+            }catch(RejectedExecutionException ignored){}
+        }else if(node.isImage()&&!closed){
             Bitmap hit=cache.get(key);
             if(hit!=null){h.image.setImageBitmap(hit);h.icon.setVisibility(View.GONE);}
             else{

@@ -73,7 +73,7 @@ public final class DirectTransferActivity extends Activity {
             if("downloads".equals(destinationKind))root=storage.downloadsRoot();
             else if("folder".equals(destinationKind)&&destination!=null)root=storage.treeRoot(destination);
             else if("usb_direct".equals(destinationKind))root=restoreUsb(getPreferences(0).getString("usb_key",""));
-            else root=defaultRoot();
+            else root=restoreAppFolder();
         }catch(Exception e){root=null;/* do not silently redirect a missing USB to internal storage */}
         home();
     }
@@ -81,6 +81,27 @@ public final class DirectTransferActivity extends Activity {
         File base=getExternalFilesDir(null);
         if(base==null)base=getFilesDir();
         return storage.localRoot(new File(base,"BYD Transfer"));
+    }
+    private DirectTransferStorage.Node restoreAppFolder()throws IOException{
+        File base=defaultRoot().file;
+        String path=getPreferences(0).getString("app_receive_folder","");
+        return storage.localRoot(DirectTransferFileOps.resolveFolder(base,path));
+    }
+    private boolean isAppNode(DirectTransferStorage.Node node){
+        try{return node!=null&&node.file!=null&&DirectTransferFileOps.managed(defaultRoot().file,node.file,true)!=null;}
+        catch(Exception e){return false;}
+    }
+    private String appPath(DirectTransferStorage.Node folder)throws IOException{
+        String relative=DirectTransferFileOps.relativeFolder(defaultRoot().file,folder.file);
+        return "BYD Transfer"+(relative.isEmpty()?"":" / "+relative.replace("/"," / "));
+    }
+    private void useAppDestination(DirectTransferStorage.Node folder)throws IOException{
+        String relative=DirectTransferFileOps.relativeFolder(defaultRoot().file,folder.file);
+        if(!relative.isEmpty())validatePath(relative);
+        root=folder;destination=null;destinationKind="app";
+        getPreferences(0).edit().putString("destination_kind","app").putString("app_receive_folder",relative)
+            .remove("destination").remove("usb_key").apply();
+        if(destinationLabel!=null)destinationLabel.setText(destinationText());
     }
     private TextView label(String s,int size,int color){
         TextView t=new TextView(this);t.setText(s);t.setTextColor(color);t.setTextSize(size);t.setPadding(0,dp(5),0,dp(5));t.setTextIsSelectable(true);return t;
@@ -103,6 +124,7 @@ public final class DirectTransferActivity extends Activity {
     private void closeGallery(){
         if(galleryAdapter!=null){galleryAdapter.close();galleryAdapter=null;}
         if(galleryGrid!=null){galleryGrid.setAdapter(null);galleryGrid=null;}
+        if(thumbnailWorker instanceof ThreadPoolExecutor)((ThreadPoolExecutor)thumbnailWorker).purge();
     }
     private void closeViewer(){
         viewerGeneration++;
@@ -135,7 +157,7 @@ public final class DirectTransferActivity extends Activity {
     }
     private void home(){
         layout();atHome=true;title("ส่งไฟล์ผ่าน Wi-Fi");
-        body.addView(label("BYD Phone Space V0.7.7 • Gallery & Flash Drive",14,CYAN));
+        body.addView(label("BYD Phone Space V0.7.8 • โฟลเดอร์สถานีชาร์จ",14,CYAN));
         body.addView(label("เปิด Hotspot ที่มือถือ แล้วเชื่อม Wi-Fi จากจอรถ ใช้แอปเดียวกันทั้งสองเครื่อง ควรจอดรถก่อนใช้งาน",16,MUTED));
         primary("ส่งจากมือถือ",()->showMode(false),false);
         primary("รับที่จอรถ",()->showMode(true),false);
@@ -147,7 +169,8 @@ public final class DirectTransferActivity extends Activity {
         body.addView(label(receive?"เชื่อม Hotspot ของมือถือ แล้วกดค้นหามือถืออัตโนมัติ ไม่ต้องกรอก IP หรือรหัส":"เลือกไฟล์หรือโฟลเดอร์ แล้วกดพร้อมส่ง จากนั้นค้นหาจากจอรถ",15,MUTED));
         if(receive){
             destinationLabel=label(destinationText(),15,TEXT);body.addView(destinationLabel);
-            button("เลือกที่เก็บ • ในเครื่อง / Downloads / Flash Drive",()->chooseStorage(DEST,null),true);
+            primary("เลือกโฟลเดอร์รับไฟล์ในแอป",this::pickReceiveFolder,true);
+            button("ที่เก็บอื่น (ถ้ารถอนุญาต)",()->chooseStorage(DEST,null),true);
             primary("ค้นหามือถืออัตโนมัติ",()->startReceive(null),true);
             body.addView(label("เมื่อพบมือถือ ให้ตรวจว่ารหัส 6 หลักตรงกันทั้งสองหน้าจอ แล้วกดตรงกัน ไม่ต้องพิมพ์รหัส",14,CYAN));
             button("เชื่อมต่อด้วย IP เอง (สำรอง)",this::manualReceive,true);
@@ -171,11 +194,11 @@ public final class DirectTransferActivity extends Activity {
         if("downloads".equals(destinationKind))return "ปลายทาง: Downloads / BYD Transfer (ไฟล์เดี่ยว/หลายไฟล์)";
         if("usb_direct".equals(destinationKind))return "ปลายทาง: Flash Drive / BYD Transfer";
         if("folder".equals(destinationKind))return "ปลายทาง: "+root.name+" (โฟลเดอร์ที่เลือก)";
-        return "ปลายทาง: BYD Transfer (พื้นที่แอปในเครื่อง)";
+        try{return "ปลายทาง: "+appPath(root);}
+        catch(Exception e){return "ปลายทางในแอปไม่พร้อม • กรุณาเลือกใหม่";}
     }
     private void openExplorer(){
-        if(root!=null)showExplorer(root,new ArrayList<>());
-        else chooseStorage(BROWSE_TREE,null);
+        try{showExplorer(defaultRoot(),new ArrayList<>());}catch(Exception e){error(e);}
     }
     private void chooseStorage(int request,DirectTransferStorage.Node source){
         if(busy)return;
@@ -278,6 +301,7 @@ public final class DirectTransferActivity extends Activity {
                 next=storage.treeRoot(uri);if(!next.dir)throw new IOException("กรุณาเลือกโฟลเดอร์");
             }
             if(request==DEST){
+                if("app".equals(kind)){useAppDestination(next);return;}
                 root=next;destination=uri;destinationKind=kind;
                 android.content.SharedPreferences.Editor prefs=getPreferences(0).edit().putString("destination_kind",kind);
                 if(uri==null)prefs.remove("destination");else prefs.putString("destination",uri.toString()).putString("last_tree_uri",uri.toString());
@@ -443,6 +467,9 @@ public final class DirectTransferActivity extends Activity {
     }
     private void startReceive(String manual){
         if(root==null){toast("กรุณาเลือกโฟลเดอร์ปลายทาง");return;}
+        if("app".equals(destinationKind)){
+            try{root=restoreAppFolder();}catch(Exception e){root=null;if(destinationLabel!=null)destinationLabel.setText(destinationText());error(e);return;}
+        }
         if("usb_direct".equals(destinationKind)){
             try{root=restoreUsb(getPreferences(0).getString("usb_key",""));}catch(Exception e){error(e);return;}
         }
@@ -571,7 +598,7 @@ public final class DirectTransferActivity extends Activity {
                 phase="รับไฟล์";report("จับคู่สำเร็จ • กำลังอ่านรายการไฟล์");
                 List<Entry> manifest=readManifest(in);setTotal(manifest);
                 try{storage.validateDestination(root,manifest);}catch(IOException ex){out.writeBoolean(false);out.flush();throw ex;}
-                boolean approved=confirm(manifest);out.writeBoolean(approved);out.flush();
+                boolean approved=confirm(manifest,root);out.writeBoolean(approved);out.flush();
                 if(!approved)return "ยกเลิกโดยยังไม่ได้รับไฟล์";
                 File cache=getExternalCacheDir();if(cache==null)cache=getCacheDir();
                 for(Entry e:manifest){
@@ -624,10 +651,12 @@ public final class DirectTransferActivity extends Activity {
         if(ok)report("ยืนยันแล้ว • รอ"+other+"กดตรงกัน");
         return ok;
     }
-    private boolean confirm(List<Entry> manifest)throws InterruptedException{
+    private boolean confirm(List<Entry> manifest,DirectTransferStorage.Node target)throws InterruptedException{
         int files=0,dirs=0;StringBuilder preview=new StringBuilder();
         for(Entry e:manifest){if(e.directory)dirs++;else files++;if(preview.length()<400)preview.append(e.path).append("\n");}
-        final String message=files+" ไฟล์ • "+dirs+" โฟลเดอร์ • "+(total<0?"ไม่ทราบขนาดทั้งหมด":human(total))+"\n\n"+preview+"\nจะข้ามชื่อที่มีอยู่แล้ว ไม่เขียนทับ";
+        String folderName=target.name;
+        try{if(isAppNode(target))folderName=appPath(target);}catch(Exception ignored){}
+        final String message="จัดเก็บที่: "+folderName+"\n\n"+files+" ไฟล์ • "+dirs+" โฟลเดอร์ • "+(total<0?"ไม่ทราบขนาดทั้งหมด":human(total))+"\n\n"+preview+"\nจะข้ามชื่อที่มีอยู่แล้ว ไม่เขียนทับ";
         CountDownLatch latch=new CountDownLatch(1);confirmation=latch;accepted=false;
         ui(()->{
             if(cancelled){latch.countDown();return;}
@@ -671,7 +700,7 @@ public final class DirectTransferActivity extends Activity {
         Button b=new Button(this);b.setAllCaps(false);b.setText(name);b.setTextSize(14);b.setMinHeight(dp(48));
         b.setTextColor(accent?BG:TEXT);
         b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(accent?CYAN:CARD));
-        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,-2,weight);params.setMargins(dp(3),0,dp(3),0);
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(weight==0?-2:0,-2,weight);params.setMargins(dp(3),0,dp(3),0);
         row.addView(b,params);b.setOnClickListener(v->{if(!busy)click.run();});actions.add(b);return b;
     }
     private void galleryBack(){
@@ -697,7 +726,8 @@ public final class DirectTransferActivity extends Activity {
     private String gallerySummary(List<DirectTransferStorage.Node> nodes){
         int pictures=0,apks=0,dirs=0,other=0;
         for(DirectTransferStorage.Node n:nodes){if(n.dir)dirs++;else if(n.isImage())pictures++;else if(n.isApk())apks++;else other++;}
-        return pictures+" รูป • "+dirs+" โฟลเดอร์ • "+apks+" APK"+(other==0?"":" • "+other+" ไฟล์อื่น");
+        return pictures+" รูป • "+dirs+" โฟลเดอร์ • "+apks+" APK"+(other==0?"":" • "+other+" ไฟล์อื่น")
+            +(nodes.isEmpty()?"":"  |  กดค้างเพื่อจัดการ");
     }
     private void galleryShell(){
         clearScreens();inGallery=true;atHome=false;
@@ -710,9 +740,16 @@ public final class DirectTransferActivity extends Activity {
         explorerPath=label(path.toString(),14,CYAN);explorerPath.setMaxLines(2);screen.addView(explorerPath);
         LinearLayout toolbar=new LinearLayout(this);toolbar.setOrientation(LinearLayout.HORIZONTAL);
         compact(toolbar,galleryParents.isEmpty()?"กลับ":"↑ โฟลเดอร์ก่อนหน้า",this::galleryBack,1,false);
-        compact(toolbar,"เปลี่ยนที่เก็บ",()->chooseStorage(BROWSE_TREE,null),1,true);
-        compact(toolbar,"รีเฟรช",()->showExplorer(galleryFolder,galleryParents),1,false);
-        screen.addView(toolbar,new LinearLayout.LayoutParams(-1,-2));
+        compact(toolbar,"ที่เก็บอื่น",()->chooseStorage(BROWSE_TREE,null),1,false);
+        compact(toolbar,"รีเฟรช",this::refreshGallery,1,false);
+        if(isAppNode(galleryFolder)){
+            LinearLayout folderTools=getResources().getConfiguration().screenWidthDp>=800?toolbar:new LinearLayout(this);
+            compact(folderTools,"+ โฟลเดอร์",()->createFolderDialog(galleryFolder,newFolder->refreshGallery()),1,true);
+            compact(folderTools,"+ สถานีชาร์จ",this::createStationDialog,1,true);
+            compact(folderTools,"รับไฟล์ที่นี่",this::receiveHere,1,false);
+            screen.addView(toolbar,new LinearLayout.LayoutParams(-1,-2));
+            if(folderTools!=toolbar)screen.addView(folderTools,new LinearLayout.LayoutParams(-1,-2));
+        }else screen.addView(toolbar,new LinearLayout.LayoutParams(-1,-2));
         galleryGrid=new GridView(this);
         galleryGrid.setNumColumns(GridView.AUTO_FIT);galleryGrid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         int width=getResources().getConfiguration().screenWidthDp;
@@ -740,7 +777,7 @@ public final class DirectTransferActivity extends Activity {
             else showItem(node);
         });
         galleryGrid.setOnItemLongClickListener((parent,view,pos,id)->{
-            if(!busy&&pos>=0&&pos<galleryNodes.size()&&!galleryNodes.get(pos).dir){showItem(galleryNodes.get(pos));return true;}
+            if(!busy&&pos>=0&&pos<galleryNodes.size()){galleryPosition=galleryGrid.getFirstVisiblePosition();showItem(galleryNodes.get(pos));return true;}
             return false;
         });
         if(!galleryNodes.isEmpty())galleryGrid.setSelection(Math.min(galleryPosition,galleryNodes.size()-1));
@@ -760,6 +797,9 @@ public final class DirectTransferActivity extends Activity {
         LinearLayout headings=new LinearLayout(this);headings.setOrientation(LinearLayout.VERTICAL);headings.setPadding(dp(10),0,0,0);
         viewerTitle=label("",17,TEXT);viewerTitle.setSingleLine(true);viewerTitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         viewerInfo=label("",13,CYAN);headings.addView(viewerTitle);headings.addView(viewerInfo);top.addView(headings,new LinearLayout.LayoutParams(0,-2,1));
+        compact(top,"จัดการ",()->showItem(viewerImages.get(viewerIndex)),0,false);
+        if(isAppNode(requested))compact(top,"ลบรูป",()->confirmDelete(viewerImages.get(viewerIndex)),0,false);
+        // Compact toolbar buttons use weight=0 for fixed natural width.
         screen.addView(top,new LinearLayout.LayoutParams(-1,-2));
         viewerImage=new ZoomImageView(this);viewerImage.setBackgroundColor(0xff050a11);
         viewerImage.setSwipeListener(new ZoomImageView.SwipeListener(){
@@ -769,7 +809,9 @@ public final class DirectTransferActivity extends Activity {
         screen.addView(viewerImage,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout bottom=new LinearLayout(this);
         viewerPrev=compact(bottom,"‹ ก่อนหน้า",()->shiftViewer(-1),1,false);
-        compact(bottom,"คัดลอกรูป",()->chooseStorage(COPY_TREE,viewerImages.get(viewerIndex)),1,true);
+        compact(bottom,"−",()->viewerImage.zoomBy(1f/1.5f),1,false);
+        compact(bottom,"พอดีจอ",()->viewerImage.resetZoom(),2,false);
+        compact(bottom,"+",()->viewerImage.zoomBy(1.5f),1,true);
         viewerNext=compact(bottom,"ถัดไป ›",()->shiftViewer(1),1,false);
         screen.addView(bottom,new LinearLayout.LayoutParams(-1,-2));
         status=label("ปัดซ้าย–ขวาเพื่อดูรูป • ใช้สองนิ้วซูม",13,MUTED);screen.addView(status);
@@ -814,12 +856,135 @@ public final class DirectTransferActivity extends Activity {
         if(!inViewer)return;
         galleryShell();bindGallery();
     }
+    private void refreshGallery(){
+        if(galleryFolder!=null)showExplorer(galleryFolder,galleryParents);
+    }
+    private interface FolderChoice{void choose(DirectTransferStorage.Node folder);}
+    private void createFolderDialog(DirectTransferStorage.Node parent,FolderChoice after){
+        if(!isAppNode(parent)){toast("สร้างได้เฉพาะในพื้นที่แอป");return;}
+        EditText name=new EditText(this);name.setSingleLine(true);name.setHint("ชื่อโฟลเดอร์ เช่น หัวชาร์จ 1");
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("สร้างโฟลเดอร์ใหม่").setView(name)
+            .setPositiveButton("สร้าง",null).setNegativeButton("ยกเลิก",null).create();
+        dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+            try{
+                File made=DirectTransferFileOps.createFolder(defaultRoot().file,parent.file,name.getText().toString().trim());
+                DirectTransferStorage.Node folder=storage.localRoot(made);
+                dialog.dismiss();after.choose(folder);
+            }catch(Exception e){name.setError(e.getMessage());}
+        }));
+        dialog.show();
+    }
+    private void createStationDialog(){
+        final DirectTransferStorage.Node parent=galleryFolder;
+        if(!isAppNode(parent)){toast("สร้างได้เฉพาะในพื้นที่แอป");return;}
+        LinearLayout form=new LinearLayout(this);form.setOrientation(LinearLayout.VERTICAL);form.setPadding(dp(22),dp(8),dp(22),dp(8));
+        EditText station=new EditText(this);station.setSingleLine(true);station.setHint("ชื่อสถานี เช่น ปตท. สุพรรณบุรี");form.addView(station);
+        TextView prompt=new TextView(this);prompt.setText("จำนวนหัวชาร์จ");prompt.setPadding(0,dp(12),0,0);form.addView(prompt);
+        NumberPicker count=new NumberPicker(this);count.setMinValue(1);count.setMaxValue(20);count.setValue(3);count.setWrapSelectorWheel(false);form.addView(count,new LinearLayout.LayoutParams(-1,-2));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("สร้างสถานีและโฟลเดอร์หัวชาร์จ").setView(form)
+            .setPositiveButton("สร้างสถานี",null).setNegativeButton("ยกเลิก",null).create();
+        dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{
+            try{
+                count.clearFocus();
+                File made=DirectTransferFileOps.createStation(defaultRoot().file,parent.file,station.getText().toString().trim(),count.getValue());
+                DirectTransferStorage.Node folder=storage.localRoot(made);
+                ArrayList<DirectTransferStorage.Node> p=new ArrayList<>(galleryParents);p.add(parent);
+                dialog.dismiss();showExplorer(folder,p);
+            }catch(Exception e){station.setError(e.getMessage());}
+        }));
+        dialog.show();
+    }
+    private void pickReceiveFolder(){
+        try{
+            DirectTransferStorage.Node start=isAppNode(root)&&root.dir?root:defaultRoot();
+            chooseAppFolder(start,"เลือกโฟลเดอร์รับไฟล์",folder->{
+                try{useAppDestination(folder);toast("เลือกแล้ว: "+appPath(folder));}catch(Exception e){error(e);}
+            });
+        }catch(Exception e){error(e);}
+    }
+    private void chooseAppFolder(DirectTransferStorage.Node folder,String purpose,FolderChoice after){
+        if(busy)return;
+        try{
+            File base=defaultRoot().file;
+            DirectTransferFileOps.managedFolder(base,folder.file);
+            List<String> options=new ArrayList<>();List<Runnable> clicks=new ArrayList<>();
+            options.add("✓ เลือกโฟลเดอร์นี้");clicks.add(()->after.choose(folder));
+            if(!base.equals(folder.file)){
+                options.add("↑ โฟลเดอร์ก่อนหน้า");clicks.add(()->{
+                    try{chooseAppFolder(storage.localRoot(DirectTransferFileOps.managedFolder(base,folder.file.getParentFile())),purpose,after);}
+                    catch(Exception e){error(e);}
+                });
+            }
+            options.add("+ สร้างโฟลเดอร์ใหม่");clicks.add(()->createFolderDialog(folder,made->chooseAppFolder(made,purpose,after)));
+            for(DirectTransferStorage.Node child:storage.children(folder))if(child.dir){
+                options.add("📁 "+child.name);clicks.add(()->chooseAppFolder(child,purpose,after));
+            }
+            new AlertDialog.Builder(this).setTitle(purpose+"\n"+appPath(folder))
+                .setItems(options.toArray(new String[0]),(d,w)->clicks.get(w).run()).setNegativeButton("ยกเลิก",null).show();
+        }catch(Exception e){error(e);}
+    }
+    private void receiveHere(){setReceiveHere(galleryFolder);}
+    private void setReceiveHere(DirectTransferStorage.Node folder){
+        try{
+            useAppDestination(folder);showMode(true);
+        }catch(Exception e){error(e);}
+    }
+    private void pickMoveFolder(DirectTransferStorage.Node source){
+        if(!isAppNode(source)||source.dir)return;
+        try{
+            chooseAppFolder(defaultRoot(),"ย้าย "+source.name,folder->{
+                try{
+                    new AlertDialog.Builder(this).setTitle("ยืนยันย้ายไฟล์")
+                        .setMessage(source.name+"\nไปยัง "+appPath(folder)+"\nไม่เขียนทับไฟล์เดิม")
+                        .setPositiveButton("ย้าย",(d,w)->{
+                            try{
+                                DirectTransferFileOps.moveLocal(defaultRoot().file,source.file,folder.file);
+                                refreshGallery();toast("ย้ายไฟล์สำเร็จ");
+                            }catch(Exception e){error(e);}
+                        }).setNegativeButton("ยกเลิก",null).show();
+                }catch(Exception e){error(e);}
+            });
+        }catch(Exception e){error(e);}
+    }
+    private void confirmDelete(DirectTransferStorage.Node node){
+        if(!isAppNode(node)){toast("ลบได้เฉพาะไฟล์ในพื้นที่แอป");return;}
+        new AlertDialog.Builder(this).setTitle(node.dir?"ลบโฟลเดอร์ว่าง?":"ลบไฟล์นี้จากรถ?")
+            .setMessage(node.name+"\n"+(node.dir?"ระบบจะไม่ลบโฟลเดอร์ที่ยังมีไฟล์หรือโฟลเดอร์ย่อย":"ลบเฉพาะไฟล์ในรถ ไม่กระทบต้นฉบับบนมือถือ กู้คืนจากแอปไม่ได้"))
+            .setPositiveButton("ลบ",(d,w)->{
+                try{
+                    DirectTransferFileOps.deleteLocal(defaultRoot().file,node.file);
+                    // A deleted, remembered receive folder must not be silently recreated or redirected.
+                    if(root!=null&&root.file!=null&&node.file.equals(root.file))root=null;
+                    if(inViewer&&viewerImages.size()>1){
+                        viewerImages.remove(node);galleryNodes.remove(node);thumbnailCache.evictAll();
+                        viewerIndex=Math.min(viewerIndex,viewerImages.size()-1);loadViewerImage();
+                    }else refreshGallery();
+                    toast("ลบสำเร็จ");
+                }catch(Exception e){error(e);}
+            }).setNegativeButton("ยกเลิก",null).show();
+    }
     private void showItem(DirectTransferStorage.Node node){
         List<String> names=new ArrayList<>();List<Runnable> choices=new ArrayList<>();
-        if(node.isImage()){
+        boolean managed=isAppNode(node);
+        if(node.dir){
+            names.add("เปิดโฟลเดอร์");choices.add(()->{
+                ArrayList<DirectTransferStorage.Node> p=new ArrayList<>(galleryParents);p.add(galleryFolder);showExplorer(node,p);
+            });
+            if(managed){
+                names.add("รับไฟล์เข้าโฟลเดอร์นี้");choices.add(()->setReceiveHere(node));
+                names.add("ลบโฟลเดอร์ (เฉพาะว่าง)");choices.add(()->confirmDelete(node));
+            }
+            new AlertDialog.Builder(this).setTitle(node.name).setItems(names.toArray(new String[0]),(d,w)->choices.get(w).run()).setNegativeButton("ปิด",null).show();
+            return;
+        }
+        if(node.isImage()&&!inViewer){
             names.add("ดูรูปเต็มจอ");choices.add(()->openViewer(node));
         }
-        names.add("คัดลอกไป Flash Drive");choices.add(()->{pendingCopy=node;chooseUsb(COPY_TREE);});
+        if(managed){
+            names.add("ย้ายไปโฟลเดอร์ในแอป");choices.add(()->pickMoveFolder(node));
+            names.add("ลบไฟล์นี้");choices.add(()->confirmDelete(node));
+        }
+        names.add("คัดลอกไป Flash Drive (ถ้ารถอนุญาต)");choices.add(()->{pendingCopy=node;chooseUsb(COPY_TREE);});
         if(Build.VERSION.SDK_INT>=29){
             names.add("คัดลอกไป Downloads ในเครื่อง");choices.add(()->{pendingCopy=node;selectRoot(COPY_TREE,"downloads",null,null);});
         }
