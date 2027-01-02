@@ -89,8 +89,10 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
         h.details.setText(node.dir?"โฟลเดอร์":(node.isApk()?"APK  •  ":"")+(node.size<0?"ไม่ทราบขนาด":String.format(Locale.ROOT,"%.2f MB",node.size/1048576.0)));
         h.image.setImageDrawable(null);h.icon.setVisibility(View.VISIBLE);
         h.icon.setTextSize(36);h.icon.setGravity(Gravity.CENTER);h.icon.setPadding(0,0,0,0);
-        h.icon.setText(node.dir?"📁":node.isApk()?"APK":node.isImage()?"…":"FILE");
-        h.icon.setTextColor(node.isApk()?0xff77e6a4:0xff9bcde9);
+        String badge=DirectTransferImagePolicy.fileBadge(node.name,node.mime,node.dir,node.isImage());
+        h.icon.setText(badge);
+        if(!node.dir&&!node.isImage())h.icon.setTextSize(badge.length()>5?18:26);
+        h.icon.setTextColor(DirectTransferImagePolicy.badgeColor(badge));
         final String key=key(node);
         h.key=key;
         if(node.dir&&!closed){
@@ -157,44 +159,82 @@ final class DirectTransferGallery extends BaseAdapter implements AutoCloseable {
         }
         return convert;
     }
-    private static String key(DirectTransferStorage.Node n){
+    static String key(DirectTransferStorage.Node n){
         return (n.file!=null?n.file.getAbsolutePath()+"|"+n.file.lastModified():String.valueOf(n.uri))+"|"+n.size;
     }
     @Override public void close(){closed=true;}
-    /** Decode a sampled copy; honour EXIF rotation/mirroring for both files and SAF/Downloads. */
-    static Bitmap decode(DirectTransferStorage storage,DirectTransferStorage.Node node,int maxEdge)throws IOException{
+    static final class Detail {
+        final Bitmap bitmap;
+        final int originalWidth,originalHeight,sample;
+        Detail(Bitmap bitmap,int w,int h,int sample){this.bitmap=bitmap;originalWidth=w;originalHeight=h;this.sample=sample;}
+    }
+    private static BitmapFactory.Options bounds(DirectTransferStorage storage,DirectTransferStorage.Node node)throws IOException{
         BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;
         try(InputStream in=storage.open(node)){BitmapFactory.decodeStream(in,null,o);}
         if(o.outWidth<=0||o.outHeight<=0)throw new IOException("ไม่สามารถอ่านรูปนี้ได้");
         if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
-        int sample=DirectTransferFileOps.sampleSize(o.outWidth,o.outHeight,maxEdge);
-        o.inJustDecodeBounds=false;o.inSampleSize=sample;o.inPreferredConfig=Bitmap.Config.ARGB_8888;
+        return o;
+    }
+    private static int orientation(DirectTransferStorage storage,DirectTransferStorage.Node node){
+        try(InputStream in=storage.open(node)){
+            return new ExifInterface(in).getAttributeInt(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL);
+        }catch(Exception ignored){return ExifInterface.ORIENTATION_NORMAL;}
+    }
+    /** Small, sampled read-only thumbnails. */
+    static Bitmap decode(DirectTransferStorage storage,DirectTransferStorage.Node node,int maxEdge)throws IOException{
+        BitmapFactory.Options o=bounds(storage,node);
+        return decodeSample(storage,node,DirectTransferFileOps.sampleSize(o.outWidth,o.outHeight,maxEdge),orientation(storage,node));
+    }
+    /** Prefer the full original pixel dimensions; fall back safely for huge images/head units with limited memory. */
+    static Detail decodeDetail(DirectTransferStorage storage,DirectTransferStorage.Node node)throws IOException{
+        BitmapFactory.Options o=bounds(storage,node);
+        int w=o.outWidth,h=o.outHeight,orient=orientation(storage,node);
+        Matrix m=orientationMatrix(orient);
+        boolean swapped=orient>=ExifInterface.ORIENTATION_TRANSPOSE&&orient<=ExifInterface.ORIENTATION_ROTATE_270;
+        Runtime vm=Runtime.getRuntime();
+        long budget=DirectTransferImagePolicy.detailBudget(vm.maxMemory(),vm.totalMemory()-vm.freeMemory());
+        int sample=DirectTransferImagePolicy.detailSample(w,h,budget,!m.isIdentity());
+        while(true){
+            try{
+                Bitmap bitmap=decodeSample(storage,node,sample,orient);
+                return new Detail(bitmap,swapped?h:w,swapped?w:h,sample);
+            }catch(OutOfMemoryError e){
+                if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
+                if(sample>=128)throw new IOException("หน่วยความจำไม่พอสำหรับรูปนี้",e);
+                sample*=2;
+            }
+        }
+    }
+    private static Matrix orientationMatrix(int orientation){
+        Matrix m=new Matrix();
+        switch(orientation){
+            case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:m.postScale(-1,1);break;
+            case ExifInterface.ORIENTATION_ROTATE_180:m.postRotate(180);break;
+            case ExifInterface.ORIENTATION_FLIP_VERTICAL:m.postScale(1,-1);break;
+            case ExifInterface.ORIENTATION_TRANSPOSE:m.postRotate(90);m.postScale(-1,1);break;
+            case ExifInterface.ORIENTATION_ROTATE_90:m.postRotate(90);break;
+            case ExifInterface.ORIENTATION_TRANSVERSE:m.postRotate(-90);m.postScale(-1,1);break;
+            case ExifInterface.ORIENTATION_ROTATE_270:m.postRotate(270);break;
+            default:break;
+        }
+        return m;
+    }
+    private static Bitmap decodeSample(DirectTransferStorage storage,DirectTransferStorage.Node node,int sample,int orientation)throws IOException{
+        if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
+        BitmapFactory.Options o=new BitmapFactory.Options();o.inSampleSize=sample;o.inPreferredConfig=Bitmap.Config.ARGB_8888;o.inScaled=false;
         Bitmap bmp;
         try(InputStream in=storage.open(node)){bmp=BitmapFactory.decodeStream(in,null,o);}
         if(bmp==null)throw new IOException("ไม่สามารถแสดงรูปนี้ได้");
         try{
             if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
-            int orientation=ExifInterface.ORIENTATION_NORMAL;
-            try(InputStream in=storage.open(node)){
-                orientation=new ExifInterface(in).getAttributeInt(ExifInterface.TAG_ORIENTATION,ExifInterface.ORIENTATION_NORMAL);
-            }catch(Exception ignored){}
-            Matrix m=new Matrix();
-            switch(orientation){
-                case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:m.postScale(-1,1);break;
-                case ExifInterface.ORIENTATION_ROTATE_180:m.postRotate(180);break;
-                case ExifInterface.ORIENTATION_FLIP_VERTICAL:m.postScale(1,-1);break;
-                case ExifInterface.ORIENTATION_TRANSPOSE:m.postRotate(90);m.postScale(-1,1);break;
-                case ExifInterface.ORIENTATION_ROTATE_90:m.postRotate(90);break;
-                case ExifInterface.ORIENTATION_TRANSVERSE:m.postRotate(-90);m.postScale(-1,1);break;
-                case ExifInterface.ORIENTATION_ROTATE_270:m.postRotate(270);break;
-                default:break;
-            }
+            Matrix m=orientationMatrix(orientation);
             if(!m.isIdentity()){
-                try{Bitmap oriented=Bitmap.createBitmap(bmp,0,0,bmp.getWidth(),bmp.getHeight(),m,true);
-                    if(oriented!=bmp){bmp.recycle();bmp=oriented;}}
-                catch(OutOfMemoryError ignored){/* fall back to unrotated preview; original stays unchanged */}
+                Bitmap oriented=Bitmap.createBitmap(bmp,0,0,bmp.getWidth(),bmp.getHeight(),m,true);
+                if(oriented!=bmp){bmp.recycle();bmp=oriented;}
             }
+            bmp.setDensity(Bitmap.DENSITY_NONE);
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("ยกเลิก");
             return bmp;
-        }catch(IOException|RuntimeException e){bmp.recycle();throw e;}
+        }catch(IOException|RuntimeException|OutOfMemoryError e){bmp.recycle();throw e;}
     }
 }

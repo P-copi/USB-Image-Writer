@@ -23,6 +23,7 @@ public class BydPhoneSpaceActivity extends Activity {
     private static final int REQ_OVERLAY = 5101;
     private boolean startOverlayWhenAllowed = false;
     private boolean openMapsWhenAllowed = false;
+    private boolean extraTools = false;
 
     private final int BG = Color.rgb(7, 16, 27);
     private final int CARD = Color.rgb(17, 31, 47);
@@ -43,15 +44,15 @@ public class BydPhoneSpaceActivity extends Activity {
     }
 
     private LinearLayout card(String icon, String title, String sub, View.OnClickListener click) {
-        LinearLayout c = new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL); c.setGravity(Gravity.CENTER_VERTICAL); c.setPadding(dp(18),dp(15),dp(18),dp(15)); c.setBackground(rounded(CARD,22)); c.setClickable(true); c.setOnClickListener(click);
+        LinearLayout c = new LinearLayout(this); c.setOrientation(LinearLayout.VERTICAL); c.setGravity(Gravity.CENTER_VERTICAL); c.setPadding(dp(15),dp(12),dp(15),dp(12));c.setMinimumHeight(dp(116)); c.setBackground(rounded(CARD,22)); c.setClickable(true); c.setOnClickListener(click);
         TextView i=tv(icon,27,TEXT,false); c.addView(i,new LinearLayout.LayoutParams(-1,dp(40)));
         c.addView(tv(title,17.5f,TEXT,true)); TextView s=tv(sub,12.5f,MUTED,false); s.setPadding(0,dp(5),0,0); c.addView(s); return c;
     }
 
     private void row(LinearLayout root, LinearLayout a, LinearLayout b) {
         LinearLayout r=new LinearLayout(this); r.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams p1=new LinearLayout.LayoutParams(0,dp(134),1); p1.setMargins(0,0,dp(6),dp(12)); r.addView(a,p1);
-        LinearLayout.LayoutParams p2=new LinearLayout.LayoutParams(0,dp(134),1); p2.setMargins(dp(6),0,0,dp(12)); r.addView(b,p2); root.addView(r);
+        LinearLayout.LayoutParams p1=new LinearLayout.LayoutParams(0,-2,1); p1.setMargins(0,0,dp(6),dp(12)); r.addView(a,p1);
+        LinearLayout.LayoutParams p2=new LinearLayout.LayoutParams(0,-2,1); p2.setMargins(dp(6),0,0,dp(12)); r.addView(b,p2); root.addView(r);
     }
 
     @Override protected void onCreate(Bundle b) {
@@ -88,19 +89,41 @@ public class BydPhoneSpaceActivity extends Activity {
         startActivity(forward);
     }
 
-    private void buildHome() {
-        ScrollView sv=new ScrollView(this); sv.setFillViewport(true); sv.setBackgroundColor(BG);
-        LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setPadding(dp(20),dp(18),dp(20),dp(28)); root.setBackgroundColor(BG); sv.addView(root);
-        LinearLayout top=new LinearLayout(this); top.setGravity(Gravity.CENTER_VERTICAL); LinearLayout names=new LinearLayout(this); names.setOrientation(LinearLayout.VERTICAL);
-        names.addView(tv("BYD PHONE SPACE",25,TEXT,true)); TextView sub=tv("Navigation • Routes • Car Ready",13.5f,MUTED,false); sub.setPadding(0,dp(4),0,0); names.addView(sub); top.addView(names,new LinearLayout.LayoutParams(0,-2,1));
-        TextView ver=tv("V0.7.11",12,CYAN,true); ver.setPadding(dp(12),dp(8),dp(12),dp(8)); ver.setGravity(Gravity.CENTER); ver.setBackground(rounded(Color.rgb(11,43,66),18)); top.addView(ver); root.addView(top);
-        LinearLayout status=new LinearLayout(this); status.setPadding(0,dp(16),0,dp(18)); status.addView(chip("พร้อมใช้งาน",true)); status.addView(chip("NAS Import",true)); status.addView(chip("Overlay",Settings.canDrawOverlays(this))); root.addView(status);
+    private LinearLayout page(String title,String subtitle){
+        ScrollView sv=new ScrollView(this);sv.setFillViewport(true);sv.setBackgroundColor(BG);
+        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(20),dp(18),dp(20),dp(24));root.setBackgroundColor(BG);sv.addView(root);
+        if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,insets)->{
+            android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars());
+            v.setPadding(dp(20)+bars.left,dp(18)+bars.top,dp(20)+bars.right,dp(24)+bars.bottom);return insets;
+        });
+        LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);LinearLayout names=new LinearLayout(this);names.setOrientation(LinearLayout.VERTICAL);
+        names.addView(tv(title,25,TEXT,true));
+        if(subtitle!=null&&!subtitle.isEmpty()){TextView sub=tv(subtitle,13.5f,MUTED,false);sub.setPadding(0,dp(4),0,0);names.addView(sub);}
+        top.addView(names,new LinearLayout.LayoutParams(0,-2,1));
+        TextView ver=tv("V0.7.12",12,CYAN,true);ver.setPadding(dp(12),dp(8),dp(12),dp(8));ver.setGravity(Gravity.CENTER);ver.setBackground(rounded(Color.rgb(11,43,66),18));top.addView(ver);root.addView(top);
+        setContentView(sv);return root;
+    }
+    private void direct(String mode){
+        Intent i=new Intent(this,DirectTransferActivity.class);i.putExtra("direct_mode",mode);startActivity(i);
+    }
+    private void buildHome(){
+        extraTools=false;LinearLayout root=page("BYD PHONE SPACE","รูปภาพ • QR ชาร์จ EV • ส่ง/รับไฟล์");
+        LinearLayout explorer=card("▣","Explorer • รูปและ QR ชาร์จ EV","เปิดโฟลเดอร์สถานีชาร์จ • ดูรูปเต็มจอ • ขยายภาพ",v->direct("explorer"));
+        explorer.setBackground(rounded(Color.rgb(16,54,76),22));
+        LinearLayout.LayoutParams ep=new LinearLayout.LayoutParams(-1,-2);ep.setMargins(0,dp(18),0,dp(12));root.addView(explorer,ep);
+        row(root,card("⇧","ส่งไฟล์จากมือถือ","เลือกภาพหรือหลายโฟลเดอร์",v->direct("send")),
+            card("⇩","รับไฟล์ที่จอรถ","จับคู่ Wi-Fi อัตโนมัติ",v->direct("receive")));
+        LinearLayout more=card("⋯","เครื่องมือเพิ่มเติม","นำทาง • NAS • Overlay • APK • ตรวจสอบเครื่อง",v->buildTools());
+        LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(-1,-2);mp.setMargins(0,0,0,dp(8));root.addView(more,mp);
+    }
+    private void buildTools(){
+        extraTools=true;LinearLayout root=page("เครื่องมือเพิ่มเติม","");
+        Button back=new Button(this);back.setAllCaps(false);back.setText("‹ กลับหน้าหลัก");back.setTextColor(TEXT);
+        back.setBackground(rounded(CARD,12));back.setOnClickListener(v->buildHome());
+        LinearLayout.LayoutParams backp=new LinearLayout.LayoutParams(-1,dp(48));backp.setMargins(0,dp(12),0,dp(16));root.addView(back,backp);
         LinearLayout hero=new LinearLayout(this); hero.setOrientation(LinearLayout.VERTICAL); hero.setPadding(dp(18),dp(17),dp(18),dp(17)); hero.setBackground(rounded(CARD2,24));
         hero.addView(tv("QUICK OVERLAY",12,CYAN,true)); TextView ht=tv("เรียกเครื่องมือของเราโดยไม่ปิดการนำทาง",19,TEXT,true); ht.setPadding(0,dp(7),0,dp(5)); hero.addView(ht); hero.addView(tv("บนโทรศัพท์ใช้ Overlay ได้ตามเดิม • จอ BYD บางรุ่นไม่อนุญาต ให้ใช้เมนูปกติแทน",13.5f,MUTED,false));
         Button ob=new Button(this); ob.setText(Settings.canDrawOverlays(this)?"เปิด Quick Overlay":"อนุญาต Quick Overlay"); ob.setAllCaps(false); ob.setTextSize(15.5f); ob.setTextColor(Color.rgb(4,22,33)); ob.setTypeface(Typeface.DEFAULT_BOLD); ob.setBackground(rounded(CYAN,18)); LinearLayout.LayoutParams op=new LinearLayout.LayoutParams(-1,dp(54)); op.setMargins(0,dp(15),0,0); hero.addView(ob,op); ob.setOnClickListener(v->ensureOverlay(false)); root.addView(hero);
-        TextView sec=tv("เมนูหลัก",16,MUTED,true); sec.setPadding(dp(2),dp(24),0,dp(12)); root.addView(sec);
-        LinearLayout transfer=card("⇄","ส่งไฟล์เข้ารถผ่าน Wi-Fi","รูปภาพ • APK • ทั้งโฟลเดอร์ • Explorer • SHA-256",v->startActivity(new Intent(this,DirectTransferActivity.class)));
-        LinearLayout.LayoutParams transferParams=new LinearLayout.LayoutParams(-1,dp(126)); transferParams.setMargins(0,0,0,dp(12)); root.addView(transfer,transferParams);
         row(root, card("⌖","Google Maps / GPack","Maps บนโทรศัพท์ • GPack บนรถ",v->{if(isBydHost())openMapsOnly();else ensureOverlay(true);}), card("▣","รูปภาพนำทาง","GPS • เปลี่ยนชื่อ • นำทาง",v->startActivity(new Intent(this,RouteImagesActivity.class))));
         row(root, card("★","เส้นทางของฉัน","ชุดรูป • โปรด • ล่าสุด",v->startActivity(new Intent(this,RoutesActivity.class))), card("▤","NAS นำเข้ารูป","LAN → Tailscale • เลือกได้หลายรูป",v->startActivity(new Intent(this,NasConnectActivity.class))));
         row(root, card("⌕","ไฟล์ / Flash Drive","ค้นหารูปในเครื่องและ USB",v->openImageBrowser()), card("＋","แอป / APK","Maps • Gboard • ติดตั้ง APK",v->startActivity(new Intent(this,AppManagerActivity.class))));
@@ -131,8 +154,10 @@ public class BydPhoneSpaceActivity extends Activity {
         vp.setMargins(0,dp(10),0,0);
         root.addView(voiceGpack,vp);
 
-        TextView foot=tv("V0.7.11 ปกโฟลเดอร์ • จัดการไฟล์ • จับคู่อัตโนมัติ • ฟังก์ชันเดิมคงไว้",12.5f,Color.rgb(112,135,158),false); foot.setGravity(Gravity.CENTER); foot.setPadding(dp(10),dp(14),dp(10),0); root.addView(foot);
-        setContentView(sv);
+    }
+
+    @Override public void onBackPressed(){
+        if(extraTools)buildHome();else super.onBackPressed();
     }
 
     private void openImageBrowser() { Intent i = new Intent(this, RouteImagesActivity.class); i.putExtra("openPicker", true); startActivity(i); }

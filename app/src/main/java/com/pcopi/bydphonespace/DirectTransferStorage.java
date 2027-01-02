@@ -29,7 +29,7 @@ final class DirectTransferStorage {
         final String downloadsPath;
         Node(File f,Uri u,String n,String m,long s,boolean d){this(f,u,n,m,s,d,null);}
         Node(File f,Uri u,String n,String m,long s,boolean d,String downloads){file=f;uri=u;name=n;mime=m;size=s;dir=d;downloadsPath=downloads;}
-        boolean isImage(){return !dir&&(mime.startsWith("image/")||mimeFor(name).startsWith("image/"));}
+        boolean isImage(){return !dir&&((mime!=null&&mime.startsWith("image/"))||DirectTransferImagePolicy.imageExtension(name)||mimeFor(name).startsWith("image/"));}
         boolean isApk(){return !dir&&name.toLowerCase(Locale.ROOT).endsWith(".apk");}
 
     }
@@ -199,7 +199,11 @@ final class DirectTransferStorage {
         return in;
     }
     InputStream open(Node node)throws IOException{
-        return node.file==null?open(node.uri):new FileInputStream(node.file);
+        if(node.file==null)return open(node.uri);
+        // file:// Nodes are read-only shared source selections. Revalidate access and path on every read.
+        if(node.uri!=null&&"file".equals(node.uri.getScheme()))return sharedSource().open(node.file);
+        if(!node.file.getCanonicalFile().equals(node.file.getAbsoluteFile()))throw new IOException("ไม่เปิดไฟล์ลิงก์");
+        return new FileInputStream(node.file);
     }
     private Node find(Node folder,String name)throws IOException{
         Node match=null;

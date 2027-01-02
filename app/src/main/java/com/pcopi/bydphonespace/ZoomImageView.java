@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Matrix;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
+import android.view.GestureDetector;
 import android.view.ScaleGestureDetector;
 import android.widget.ImageView;
 
@@ -21,6 +22,8 @@ public class ZoomImageView extends ImageView {
     private long downTime;
     private boolean dragging,multiTouch;
     private SwipeListener swipeListener;
+    private GestureDetector detailGestures;
+    private float maxZoom=5f,fitScale=1f;
 
     public ZoomImageView(Context context) { this(context, null); }
 
@@ -32,7 +35,7 @@ public class ZoomImageView extends ImageView {
                 float factor = detector.getScaleFactor();
                 float next = scale * factor;
                 if (next < 1f) factor = 1f / scale;
-                if (next > 5f) factor = 5f / scale;
+                if (next > maxZoom) factor = maxZoom / scale;
                 scale *= factor;
                 matrix.postScale(factor, factor, detector.getFocusX(), detector.getFocusY());
                 constrain();
@@ -45,13 +48,36 @@ public class ZoomImageView extends ImageView {
         this.swipeListener = listener;
     }
 
+    /** Opt-in only for Direct Transfer; other existing viewers keep their original behavior. */
+    public void enableDetailGestures(Runnable singleTap){
+        maxZoom=32f;
+        scaleDetector.setQuickScaleEnabled(false);
+        detailGestures=new GestureDetector(getContext(),new GestureDetector.SimpleOnGestureListener(){
+            @Override public boolean onDown(MotionEvent e){return true;}
+            @Override public boolean onSingleTapConfirmed(MotionEvent e){if(singleTap!=null)singleTap.run();return true;}
+            @Override public boolean onDoubleTap(MotionEvent e){
+                if(getDrawable()==null)return true;
+                if(isZoomed())resetZoom();
+                else zoomAround(Math.max(2f,1f/fitScale),e.getX(),e.getY());
+                return true;
+            }
+        });
+    }
+    private void zoomAround(float absolute,float x,float y){
+        float next=Math.max(1f,Math.min(maxZoom,absolute));
+        matrix.postScale(next/scale,next/scale,x,y);scale=next;constrain();
+    }
+    public void zoomToPixels(){
+        if(getDrawable()!=null){resetZoom();zoomAround(Math.max(1f,1f/fitScale),getWidth()/2f,getHeight()/2f);}
+    }
+
     public boolean isZoomed() {
         return scale > 1.04f;
     }
 
     public void zoomBy(float factor) {
         if(getDrawable()==null||factor<=0)return;
-        float next=Math.max(1f,Math.min(5f,scale*factor));
+        float next=Math.max(1f,Math.min(maxZoom,scale*factor));
         if(next<=1.001f){resetZoom();return;}
         matrix.postScale(next/scale,next/scale,getWidth()/2f,getHeight()/2f);
         scale=next;constrain();
@@ -78,6 +104,7 @@ public class ZoomImageView extends ImageView {
         float dh = getDrawable().getIntrinsicHeight();
         if (dw <= 0 || dh <= 0) return;
         float s = Math.min((float)getWidth()/dw, (float)getHeight()/dh);
+        fitScale=s;
         float dx = (getWidth() - dw*s) / 2f;
         float dy = (getHeight() - dh*s) / 2f;
         matrix.reset();
@@ -94,6 +121,7 @@ public class ZoomImageView extends ImageView {
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         scaleDetector.onTouchEvent(event);
+        if(detailGestures!=null)detailGestures.onTouchEvent(event);
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downX = lastX = event.getX();
